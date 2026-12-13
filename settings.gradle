@@ -1,0 +1,6 @@
+rootProject.name = 'veilgate-java'
+
+include 'veilgate-core', 'veilgate-webflux', 'veilgate-servlet'
+project(':veilgate-core').projectDir = file('core')
+project(':veilgate-webflux').projectDir = file('webflux')
+project(':veilgate-servlet').projectDir = file('servlet')

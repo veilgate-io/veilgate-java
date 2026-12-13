@@ -1,0 +1,12 @@
+dependencies {
+    api project(':veilgate-core')
+    implementation 'com.fasterxml.jackson.core:jackson-databind'
+
+    // Provided by the host application (Spring Cloud Gateway or any WebFlux app).
+    compileOnly 'org.springframework:spring-webflux'
+    compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
+    compileOnly 'io.projectreactor:reactor-core'
+    compileOnly 'org.springframework.data:spring-data-redis'   // only for session-store: redis
+
+    testImplementation 'org.springframework.boot:spring-boot-starter-webflux'
+}

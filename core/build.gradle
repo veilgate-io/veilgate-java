@@ -1,0 +1,10 @@
+dependencies {
+    // The only hard runtime dependency of the core: BouncyCastle (ML-KEM, X25519, P-384).
+    implementation 'org.bouncycastle:bcprov-jdk18on:1.87'
+
+    // VeilgateProperties carries @ConfigurationProperties for Spring Boot users; it is a plain bean without Spring.
+    compileOnly 'org.springframework.boot:spring-boot'
+    annotationProcessor 'org.springframework.boot:spring-boot-configuration-processor'
+
+    testImplementation 'com.fasterxml.jackson.core:jackson-databind'
+}
