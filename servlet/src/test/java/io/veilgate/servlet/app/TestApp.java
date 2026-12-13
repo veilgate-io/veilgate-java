@@ -102,6 +102,55 @@ public class TestApp {
 
         @GetMapping("/secret/data")
         Map<String, Object> secret() { return Map.of("secret", 42); }
+
+        /** A download: bytes that are not text. */
+        @GetMapping(value = "/file", produces = "image/png")
+        org.springframework.http.ResponseEntity<byte[]> file() {
+            return org.springframework.http.ResponseEntity.ok().header("Content-Disposition", "attachment; filename=\"a.png\"").body(FILE);
+        }
+
+        /** A multipart upload, read the way an application reads one. */
+        @PostMapping("/upload")
+        Map<String, Object> upload(@RequestParam("title") String title,
+                @RequestParam("file") org.springframework.web.multipart.MultipartFile file) throws java.io.IOException {
+            return Map.of("title", title, "name", String.valueOf(file.getOriginalFilename()), "type", String.valueOf(file.getContentType()),
+                    "size", file.getSize(), "sha", sha(file.getBytes()));
+        }
+
+        /** A raw upload. */
+        @PostMapping("/blob")
+        Map<String, Object> blob(@org.springframework.web.bind.annotation.RequestBody byte[] body,
+                @org.springframework.web.bind.annotation.RequestHeader("Content-Type") String type) {
+            return Map.of("type", type, "size", body.length, "sha", sha(body));
+        }
+
+        @GetMapping("/rows/all")
+        Map<String, Object> rows() { return Map.of("rows", java.util.Collections.nCopies(400, "the same words again and again")); }
+
+        @GetMapping("/seen")
+        Map<String, Object> seen(jakarta.servlet.http.HttpServletRequest request) {
+            Map<String, Object> out = new java.util.TreeMap<>();
+            for (String name : java.util.Collections.list(request.getHeaderNames())) out.put(name.toLowerCase(), request.getHeader(name));
+            return out;
+        }
+    }
+
+    public static final byte[] FILE = fileBytes();
+
+    private static byte[] fileBytes() {
+        byte[] bytes = new byte[5000];
+        new java.util.Random(7).nextBytes(bytes);
+        byte[] head = { (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, (byte) 0xff, (byte) 0xd8, 0x00, (byte) 0x80 };
+        System.arraycopy(head, 0, bytes, 0, head.length);
+        return bytes;
+    }
+
+    public static String sha(byte[] bytes) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
+        }
     }
 
     /** The application's own WebSocket endpoint: echoes, reports what it was opened with, and can close on request. */

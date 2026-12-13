@@ -43,7 +43,6 @@ class ChainModeTest extends TunnelTestSupport {
         assertThat(b.path("headers").path("authorization").asText()).isEqualTo("Bearer inner");
         assertThat(b.path("headers").path("x-custom").asText()).isEqualTo("yes");
         // Outer-hop headers do not reach the application, neither the real ones nor inner attempts to set them.
-        assertThat(b.path("headers").has("x-pq-session")).isFalse();
         assertThat(b.path("headers").has("accept-encoding")).isFalse();
         assertThat(b.path("headers").has("content-type")).isFalse();
         assertThat(b.path("body").isNull()).isTrue();
@@ -172,11 +171,14 @@ class ChainModeTest extends TunnelTestSupport {
         assertThat(garbage.statusCode()).isEqualTo(400);
         assertThat(TunnelClient.error(garbage)).isEqualTo("bad_request");
 
-        HttpResponse<byte[]> shortKey = c.post(c.openSegment(), "{\"v\":1,\"suites\":[\"hybrid-768\"],\"pk\":\"AAAA\"}".getBytes(StandardCharsets.UTF_8), json);
-        assertThat(shortKey.statusCode()).isEqualTo(400);
+        // A handshake that is not sealed with the token is refused like a wrong token: nothing is parsed.
+        HttpResponse<byte[]> unsealed = c.post(c.openSegment(), "{\"v\":2,\"suites\":[\"hybrid-768\"],\"pk\":\"AAAA\"}".getBytes(StandardCharsets.UTF_8), json);
+        assertThat(unsealed.statusCode()).isEqualTo(401);
+        assertThat(TunnelClient.error(unsealed)).isEqualTo("unauthorized");
 
-        HttpResponse<byte[]> wrongVersion = c.post(c.openSegment(), "{\"v\":2,\"suites\":[\"hybrid-768\"]}".getBytes(StandardCharsets.UTF_8), json);
-        assertThat(wrongVersion.statusCode()).isEqualTo(400);
+        assertThat(c.openWith("{\"v\":2,\"suites\":[\"hybrid-768\"],\"pk\":\"AAAA\"}").statusCode()).as("short key").isEqualTo(400);
+        assertThat(c.openWith("{\"v\":1,\"suites\":[\"hybrid-768\"]}").statusCode()).as("old version").isEqualTo(400);
+        assertThat(c.openWith("not json").statusCode()).isEqualTo(400);
 
         HttpResponse<byte[]> unknownSuite = c.hello(new TestKem(Suite.HYBRID_768), List.of("rot13"));
         assertThat(unknownSuite.statusCode()).isEqualTo(426);
@@ -200,7 +202,7 @@ class ChainModeTest extends TunnelTestSupport {
         TunnelClient c = connected();
         HttpResponse<String> plain = c.plain("GET", "/secret/data", Map.of());
         assertThat(plain.statusCode()).isEqualTo(403);
-        assertThat(plain.body()).contains("tunnel_required");
+        assertThat(plain.body()).as("a bare 403: nothing says why").isEmpty();
         assertThat(c.plain("GET", "/secret/%64ata", Map.of()).statusCode()).isEqualTo(403);
 
         TunnelClient.Result r = c.call("GET", "/secret/data");
@@ -221,7 +223,7 @@ class ChainModeTest extends TunnelTestSupport {
         assertThat(preflight.statusCode()).isEqualTo(204);
         assertThat(preflight.headers().firstValue("Access-Control-Allow-Origin")).contains("https://app.example");
         assertThat(preflight.headers().firstValue("Access-Control-Allow-Methods")).contains("POST");
-        assertThat(preflight.headers().firstValue("Access-Control-Allow-Headers").orElse("")).contains("X-PQ-Session");
+        assertThat(preflight.headers().firstValue("Access-Control-Allow-Headers").orElse("")).isEqualTo("Content-Type");
 
         HttpResponse<String> other = c.plain("OPTIONS", "/pq/call", Map.of("Origin", "https://evil.example"));
         assertThat(other.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();

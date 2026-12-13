@@ -9,7 +9,7 @@ import java.util.Arrays;
  * Spec §13 channels: a WebSocket carried inside the tunnel.
  *
  * <pre>
- * keys    okm = HKDF-SHA256(ikm = chan, salt = sn ‖ cn, info = "veilgate v1 ws", 64)
+ * keys    okm = HKDF-SHA256(ikm = chan, salt = sn ‖ cn, info = "veilgate v2 ws", 64)
  *         c2s = okm[0..32)   s2c = okm[32..64)
  * record  as in §3; AAD "wsc" (client → server) or "wss" (server → client). Counters start at 1
  *         and go up by exactly 1 per record.
@@ -26,7 +26,7 @@ public final class Channels {
     /** Default padding block in bytes. */
     public static final int DEFAULT_PAD = 256;
 
-    private static final byte[] INFO = "veilgate v1 ws".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] INFO = "veilgate v2 ws".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] WSC = "wsc".getBytes(StandardCharsets.US_ASCII);
     private static final byte[] WSS = "wss".getBytes(StandardCharsets.US_ASCII);
 

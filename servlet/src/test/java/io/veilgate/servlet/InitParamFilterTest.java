@@ -51,7 +51,10 @@ class InitParamFilterTest {
         TestKem kem = new TestKem(Suite.HYBRID_768);
         MockHttpServletRequest hello = new MockHttpServletRequest("POST", "/tunnel/open");
         hello.addHeader("Origin", "https://b.example");
-        hello.setContent(("{\"v\":1,\"suites\":[\"hybrid-768\"],\"pk\":\"" + Base64.getEncoder().encodeToString(kem.publicKey()) + "\"}").getBytes());
+        io.veilgate.crypto.Envelope.Keys envelope = io.veilgate.crypto.Envelope.keys("web-xml-token");
+        byte[] sealed = io.veilgate.crypto.Envelope.seal(envelope.c2s(), io.veilgate.crypto.Envelope.requestAad(),
+                ("{\"v\":2,\"suites\":[\"hybrid-768\"],\"pk\":\"" + Base64.getEncoder().encodeToString(kem.publicKey()) + "\"}").getBytes());
+        hello.setContent(sealed);
         MockHttpServletResponse res = new MockHttpServletResponse();
         MockFilterChain chain = new MockFilterChain();
         filter.doFilter(hello, res, chain);
@@ -59,7 +62,8 @@ class InitParamFilterTest {
         assertThat(chain.getRequest()).isNull();
         assertThat(res.getStatus()).isEqualTo(200);
         assertThat(res.getHeader("Access-Control-Allow-Origin")).isEqualTo("https://b.example");
-        JsonNode json = new ObjectMapper().readTree(res.getContentAsByteArray());
+        JsonNode json = new ObjectMapper().readTree(io.veilgate.crypto.Envelope.open(envelope.s2c(),
+                io.veilgate.crypto.Envelope.responseAad(sealed), res.getContentAsByteArray()));
         assertThat(json.path("suite").asText()).isEqualTo("hybrid-768");
         assertThat(kem.decapsulate(Base64.getDecoder().decode(json.path("ct").asText()))).hasSize(32);
 

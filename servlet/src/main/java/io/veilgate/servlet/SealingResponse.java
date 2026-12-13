@@ -52,6 +52,8 @@ final class SealingResponse extends HttpServletResponseWrapper {
     private final byte[] s2c;
     private final long requestCounter;
     private final int pad;
+    private final boolean errorCodes;
+    private volatile boolean compress;
     private final Set<String> outerHeaders;
     /** The application's response headers, lower-case name to values, in the order they were set. */
     private final Map<String, List<String>> headers = new LinkedHashMap<>();
@@ -69,8 +71,9 @@ final class SealingResponse extends HttpServletResponseWrapper {
      * @param outerHeaders lower-case names of the headers that stay on the outer response
      */
     SealingResponse(HttpServletResponse outer, SyncSessionStore store, String sid, byte[] s2c, long requestCounter,
-            int pad, Set<String> outerHeaders) {
+            int pad, Set<String> outerHeaders, boolean errorCodes) {
         super(outer);
+        this.errorCodes = errorCodes;
         this.pad = pad;
         this.outerHeaders = outerHeaders;
         this.outer = outer;
@@ -81,6 +84,9 @@ final class SealingResponse extends HttpServletResponseWrapper {
     }
 
     boolean isSealed() { return sealed.get(); }
+
+    /** Whether the response may be compressed before it is sealed (the client can read it, the path allows it). */
+    void compress(boolean on) { this.compress = on; }
 
     // ---------------------------------------------------------------- sealing
 
@@ -98,9 +104,18 @@ final class SealingResponse extends HttpServletResponseWrapper {
         byte[] body = forcedStatus > 0 ? forcedBody : buffer.toByteArray();
         ObjectNode out = VeilgateServletFilter.JSON.createObjectNode();
         out.put("s", forcedStatus > 0 ? forcedStatus : status);
+        byte[] raw = null;
         if (body != null && body.length > 0) {
-            Charset charset = forcedStatus > 0 ? StandardCharsets.UTF_8 : charset();
-            out.set("b", VeilgateServletFilter.bodyNode(new String(body, charset)));
+            if (forcedStatus > 0) {
+                out.set("b", VeilgateServletFilter.bodyNode(new String(body, StandardCharsets.UTF_8)));
+            } else {
+                // JSON as its value, text as a string; a file, an image or text in another charset as the bytes themselves.
+                Records.BodyKind kind = StandardCharsets.UTF_8.equals(charset()) ? Records.bodyKind(contentType, body) : Records.BodyKind.BYTES;
+                String text = kind == Records.BodyKind.BYTES ? null : new String(body, StandardCharsets.UTF_8);
+                if (kind == Records.BodyKind.JSON) out.set("b", VeilgateServletFilter.bodyNode(text));
+                else if (kind == Records.BodyKind.TEXT) out.put("b", text);
+                else raw = body;
+            }
         }
         if (forcedStatus <= 0) {
             ObjectNode h = VeilgateServletFilter.JSON.createObjectNode();
@@ -121,11 +136,14 @@ final class SealingResponse extends HttpServletResponseWrapper {
         Long n = store.nextOutCounter(sid);
         if (n == null) {
             // The session vanished while the application was working: make the client handshake again.
-            VeilgateServletFilter.writeJson(outer, 401, VeilgateServletFilter.JSON.createObjectNode().put("error", "pq_session"));
+            if (errorCodes) VeilgateServletFilter.writeJson(outer, 401, VeilgateServletFilter.JSON.createObjectNode().put("error", "pq_session"));
+            else VeilgateServletFilter.bare(outer, 401);
             return;
         }
-        byte[] record = Records.seal(s2c, n, Records.responseAad(requestCounter),
-                Channels.padJson(VeilgateServletFilter.JSON.writeValueAsBytes(out), pad));
+        byte[] plain = VeilgateServletFilter.JSON.writeValueAsBytes(out);
+        if (raw != null) plain = Records.frame(plain, raw);
+        if (compress) plain = Records.deflate(plain);
+        byte[] record = Records.seal(s2c, n, Records.responseAad(requestCounter), Channels.padJson(plain, pad));
         outer.setStatus(200);
         outer.setContentType("application/octet-stream");
         outer.setContentLength(record.length);

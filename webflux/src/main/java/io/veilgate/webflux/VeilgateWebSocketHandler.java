@@ -205,10 +205,13 @@ public class VeilgateWebSocketHandler implements WebSocketHandler {
             }
             String sessionHeader = props.getSessionHeader().toLowerCase(Locale.ROOT);
             HttpHeaders headers = new HttpHeaders();
-            upgradeHeaders.forEach((name, values) -> {
-                String lower = name.toLowerCase(Locale.ROOT);
-                if (!SKIPPED.contains(lower) && !lower.equals(sessionHeader)) headers.put(name, new ArrayList<>(values));
-            });
+            // Strict headers: nothing of the outer upgrade (cookies included) reaches the application.
+            if (props.isInheritHeaders()) {
+                upgradeHeaders.forEach((name, values) -> {
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    if (!SKIPPED.contains(lower) && !lower.equals(sessionHeader)) headers.put(name, new ArrayList<>(values));
+                });
+            }
             JsonNode h = msg.path("h");
             if (h.isObject()) {
                 h.fields().forEachRemaining(e -> {

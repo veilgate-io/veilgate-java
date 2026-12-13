@@ -233,9 +233,12 @@ final class VeilgateWebSocketEndpoint extends Endpoint {
             }
             String sessionHeader = props.getSessionHeader().toLowerCase(Locale.ROOT);
             Map<String, String> headers = new LinkedHashMap<>();
-            upgradeHeaders.forEach((name, value) -> {
-                if (!SKIPPED.contains(name) && !name.equals(sessionHeader)) headers.put(name, value);
-            });
+            // Strict headers: nothing of the outer upgrade (cookies included) reaches the application.
+            if (props.isInheritHeaders()) {
+                upgradeHeaders.forEach((name, value) -> {
+                    if (!SKIPPED.contains(name) && !name.equals(sessionHeader)) headers.put(name, value);
+                });
+            }
             JsonNode h = msg.path("h");
             if (h.isObject()) {
                 h.fields().forEachRemaining(e -> {

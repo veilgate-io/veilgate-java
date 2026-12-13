@@ -23,7 +23,19 @@ public class VeilgateProperties {
     /** Encrypted call path segment, appended to {@code basePath}. Client and server must match. */
     private String callPath = "/call";
     /** Request header that carries the session id on a call. Compared case-insensitively. Client and server must match. */
-    private String sessionHeader = "X-PQ-Session";
+    private String sessionHeader = "";
+    /** false = the tunnel endpoints answer errors with a status and no body. */
+    private boolean errorCodes = true;
+    /**
+     * false = the restored request has only Host and the headers sent inside the record; cookies
+     * and every other header of the outer request are dropped.
+     */
+    private boolean inheritHeaders = true;
+    /**
+     * Patterns of paths whose responses are compressed before they are sealed. Not for responses
+     * that mix a secret with input an attacker can choose.
+     */
+    private java.util.List<String> compress = new java.util.ArrayList<>();
     /** Minimum NIST security level a client must negotiate: 3 (hybrid-768) or 5 (hybrid-1024). */
     private int minLevel = 3;
     /** memory = single instance; redis = shared by all gateway instances. */
@@ -190,7 +202,13 @@ public class VeilgateProperties {
     public String getCallPath() { return callPath; }
     public void setCallPath(String callPath) { this.callPath = callPath; }
     public String getSessionHeader() { return sessionHeader; }
-    public void setSessionHeader(String sessionHeader) { this.sessionHeader = sessionHeader; }
+    public void setSessionHeader(String sessionHeader) { this.sessionHeader = sessionHeader == null ? "" : sessionHeader.trim(); }
+    public boolean isErrorCodes() { return errorCodes; }
+    public void setErrorCodes(boolean errorCodes) { this.errorCodes = errorCodes; }
+    public boolean isInheritHeaders() { return inheritHeaders; }
+    public void setInheritHeaders(boolean inheritHeaders) { this.inheritHeaders = inheritHeaders; }
+    public java.util.List<String> getCompress() { return compress; }
+    public void setCompress(java.util.List<String> compress) { this.compress = compress; }
     public int getMinLevel() { return minLevel; }
     public void setMinLevel(int minLevel) { this.minLevel = minLevel; }
     public Store getSessionStore() { return sessionStore; }

@@ -15,6 +15,7 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import io.veilgate.crypto.Envelope;
 import io.veilgate.crypto.KeySchedule;
 import io.veilgate.crypto.Records;
 import io.veilgate.crypto.Suite;
@@ -28,11 +29,12 @@ public class TunnelClient {
     private final String basePath;   // e.g. /pq
     private final String token;
 
-    // Plaintext handshake naming. Defaults match the veilgate 0.2.0 server defaults; a test with a
-    // non-default profile overrides them with naming(...) / fields(...) so client and server still agree.
+    // Handshake naming. Defaults match the server defaults; a test with a non-default profile
+    // overrides them with naming(...) / fields(...) so client and server still agree.
     private String openSegment = "/open";
     private String callSegment = "/call";
-    private String sessionHeader = "X-PQ-Session";
+    /** Empty: the session id travels as the first 16 bytes of the call body. */
+    private String sessionHeader = "";
     private String fV = "v";
     private String fSuites = "suites";
     private String fPk = "pk";
@@ -48,7 +50,7 @@ public class TunnelClient {
     private JsonNode lastHeaders;
 
     /** The inner answer of one tunnelled call. */
-    public record Result(int status, JsonNode body, HttpResponse<byte[]> outer) {}
+    public record Result(int status, JsonNode body, HttpResponse<byte[]> outer, byte[] raw) {}
 
     public TunnelClient(String base, String token) { this(base, "/pq", token); }
 
@@ -87,13 +89,51 @@ public class TunnelClient {
 
     // ---------------------------------------------------------------- handshake
 
-    /** POST {base}{open} offering {@code suites} with the public key of {@code kem}; no interpretation. */
+    /**
+     * POST {base}{open} offering {@code suites} with the public key of {@code kem}, sealed in the
+     * handshake envelope. A sealed answer (200, 426) is returned opened: its body is the JSON inside.
+     */
     public HttpResponse<byte[]> hello(TestKem kem, List<String> suites) throws IOException, InterruptedException {
         ObjectNode req = JSON.createObjectNode();
-        req.put(fV, 1);
+        req.put(fV, 2);
         suites.forEach(req.putArray(fSuites)::add);
         req.put(fPk, Base64.getEncoder().encodeToString(kem.publicKey()));
-        return post(openSegment, JSON.writeValueAsBytes(req), Map.of("Content-Type", "application/json"));
+        Envelope.Keys keys = Envelope.keys(token);
+        byte[] sealed = Envelope.seal(keys.c2s(), Envelope.requestAad(), JSON.writeValueAsBytes(req));
+        lastOpenRequest = sealed;
+        HttpResponse<byte[]> res = post(openSegment, sealed, Map.of("Content-Type", "application/octet-stream"));
+        lastOpenResponse = res.body();
+        if (res.statusCode() != 200 && res.statusCode() != 426) return res;
+        byte[] opened;
+        try {
+            opened = Envelope.open(keys.s2c(), Envelope.responseAad(sealed), res.body());
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("the handshake answer did not open", e);
+        }
+        return new Opened(res, opened);
+    }
+
+    /** POST {base}{open} with {@code json} sealed in the handshake envelope; the answer as it came. */
+    public HttpResponse<byte[]> openWith(String json) throws IOException, InterruptedException {
+        byte[] sealed = Envelope.seal(Envelope.keys(token).c2s(), Envelope.requestAad(), json.getBytes(StandardCharsets.UTF_8));
+        return post(openSegment, sealed, Map.of("Content-Type", "application/octet-stream"));
+    }
+
+    /** The bytes of the last handshake as they crossed the wire. */
+    public byte[] lastOpenRequest() { return lastOpenRequest; }
+    public byte[] lastOpenResponse() { return lastOpenResponse; }
+    private byte[] lastOpenRequest;
+    private byte[] lastOpenResponse;
+
+    /** A handshake answer with the envelope removed. */
+    private record Opened(HttpResponse<byte[]> outer, byte[] body) implements HttpResponse<byte[]> {
+        @Override public int statusCode() { return outer.statusCode(); }
+        @Override public HttpRequest request() { return outer.request(); }
+        @Override public java.util.Optional<HttpResponse<byte[]>> previousResponse() { return outer.previousResponse(); }
+        @Override public java.net.http.HttpHeaders headers() { return outer.headers(); }
+        @Override public java.util.Optional<javax.net.ssl.SSLSession> sslSession() { return outer.sslSession(); }
+        @Override public URI uri() { return outer.uri(); }
+        @Override public HttpClient.Version version() { return outer.version(); }
     }
 
     public TunnelClient handshake() throws IOException, InterruptedException { return handshake(Suite.HYBRID_768); }
@@ -131,11 +171,12 @@ public class TunnelClient {
             throw new IllegalStateException("call answered " + outer.statusCode() + " " + new String(outer.body(), StandardCharsets.UTF_8));
         }
         try {
-            byte[] plain = Records.open(s2c, Records.responseAad(requestCounter), outer.body());
-            JsonNode json = JSON.readTree(plain);
+            byte[] plain = Records.inflate(Records.open(s2c, Records.responseAad(requestCounter), outer.body()));
+            Records.Message message = Records.message(plain);
+            JsonNode json = JSON.readTree(message.head());
             lastHeaders = json.path("h");
-            return new Result(json.path("s").asInt(), json.get("b"), outer);
-        } catch (GeneralSecurityException e) {
+            return new Result(json.path("s").asInt(), json.get("b"), outer, message.body());
+        } catch (GeneralSecurityException | java.util.zip.DataFormatException e) {
             throw new IllegalStateException("the response record did not open", e);
         }
     }
@@ -146,12 +187,39 @@ public class TunnelClient {
         msg.put("m", method).put("p", path);
         if (body != null) msg.set("b", JSON.valueToTree(body));
         if (headers != null && !headers.isEmpty()) msg.set("h", JSON.valueToTree(headers));
+        if (acceptCompressed) msg.put("z", 1);
         return Records.seal(c2s, ++counter, Records.requestAad(), JSON.writeValueAsBytes(msg));
+    }
+
+    /** Announce that this client reads compressed responses. */
+    public TunnelClient acceptCompressed() { this.acceptCompressed = true; return this; }
+    private boolean acceptCompressed;
+
+    /** One tunnelled call whose body is raw bytes (a file, a multipart form). */
+    public Result upload(String method, String path, byte[] bytes, Map<String, String> headers) throws IOException, InterruptedException {
+        ObjectNode msg = JSON.createObjectNode();
+        msg.put("m", method).put("p", path);
+        if (headers != null && !headers.isEmpty()) msg.set("h", JSON.valueToTree(headers));
+        long requestCounter = ++counter;
+        HttpResponse<byte[]> outer = send(Records.seal(c2s, requestCounter, Records.requestAad(), Records.frame(JSON.writeValueAsBytes(msg), bytes)));
+        if (outer.statusCode() != 200) throw new IllegalStateException("upload answered " + outer.statusCode());
+        try {
+            Records.Message message = Records.message(Records.open(s2c, Records.responseAad(requestCounter), outer.body()));
+            JsonNode json = JSON.readTree(message.head());
+            return new Result(json.path("s").asInt(), json.get("b"), outer, message.body());
+        } catch (GeneralSecurityException e) {
+            throw new IllegalStateException("the response record did not open", e);
+        }
     }
 
     /** POST {base}{call} with this session's id and the given record bytes; no interpretation. */
     public HttpResponse<byte[]> send(byte[] record) throws IOException, InterruptedException {
-        return post(callSegment, record, Map.of("Content-Type", "application/octet-stream", sessionHeader, sid));
+        if (!sessionHeader.isEmpty()) return post(callSegment, record, Map.of("Content-Type", "application/octet-stream", sessionHeader, sid));
+        byte[] id = Base64.getUrlDecoder().decode(sid);
+        byte[] body = new byte[id.length + record.length];
+        System.arraycopy(id, 0, body, 0, id.length);
+        System.arraycopy(record, 0, body, id.length, record.length);
+        return post(callSegment, body, Map.of("Content-Type", "application/octet-stream"));
     }
 
     public HttpResponse<byte[]> post(String endpoint, byte[] body, Map<String, String> headers) throws IOException, InterruptedException {
@@ -169,6 +237,6 @@ public class TunnelClient {
     }
 
     public static String error(HttpResponse<byte[]> response) throws IOException {
-        return JSON.readTree(response.body()).path("error").asText(null);
+        return response.body().length == 0 ? null : JSON.readTree(response.body()).path("error").asText(null);
     }
 }

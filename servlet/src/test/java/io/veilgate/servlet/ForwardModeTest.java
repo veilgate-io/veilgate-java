@@ -27,7 +27,6 @@ class ForwardModeTest extends TunnelTestSupport {
         assertThat(r.body().path("query").asText()).isEqualTo("a=1&b=two%20words");
         assertThat(r.body().path("params").path("b").path(0).asText()).isEqualTo("two words");
         assertThat(r.body().path("headers").path("authorization").asText()).isEqualTo("Bearer inner");
-        assertThat(r.body().path("headers").has("x-pq-session")).isFalse();
         assertThat(r.body().path("dispatcher").asText()).isEqualTo("FORWARD");
     }
 

@@ -37,9 +37,9 @@ Gradle:
 
 ```groovy
 dependencies {
-    implementation 'io.github.veilgate-io:veilgate-servlet:0.2.0'   // Spring MVC, servlet containers
+    implementation 'io.github.veilgate-io:veilgate-servlet:0.3.0'   // Spring MVC, servlet containers
     // or
-    implementation 'io.github.veilgate-io:veilgate-webflux:0.2.0'   // Spring Cloud Gateway, WebFlux
+    implementation 'io.github.veilgate-io:veilgate-webflux:0.3.0'   // Spring Cloud Gateway, WebFlux
 }
 ```
 
@@ -49,7 +49,7 @@ Maven:
 <dependency>
   <groupId>io.github.veilgate-io</groupId>
   <artifactId>veilgate-servlet</artifactId>   <!-- or veilgate-webflux -->
-  <version>0.2.0</version>
+  <version>0.3.0</version>
 </dependency>
 ```
 
@@ -70,17 +70,20 @@ All properties:
 | `veilgate.enabled` | `true` | Turn the tunnel on or off. With `false` nothing is registered: no endpoints, and protected paths are not enforced. |
 | `veilgate.token` | required | Salts the key schedule. A client with a different token cannot open the tunnel. |
 | `veilgate.base-path` | `/pq` | Where the open and call endpoints live. |
-| `veilgate.open-path` | `/open` | Plaintext handshake path segment, appended to `base-path` (full path `/pq/open`). |
+| `veilgate.open-path` | `/open` | Handshake path segment, appended to `base-path` (full path `/pq/open`). |
 | `veilgate.call-path` | `/call` | Encrypted call path segment, appended to `base-path` (full path `/pq/call`). |
-| `veilgate.session-header` | `X-PQ-Session` | Request header carrying the session id on a call. Compared case-insensitively. |
+| `veilgate.session-header` | none | By default the session id is the first 16 bytes of each call body and there is no header. Set a name to read it from that request header instead; the client must be given the same name. |
+| `veilgate.error-codes` | `true` | `false` answers the tunnel's own errors with the status and an empty body. |
+| `veilgate.inherit-headers` | `true` | `false` gives the application only `Host` and the headers the client sent inside the tunnel; cookies of the outer request are dropped. |
+| `veilgate.compress` | none | Patterns of paths whose responses are compressed before they are encrypted. Never paths whose response mixes a secret with caller-chosen input (BREACH). |
 | `veilgate.fields.*` | field name = default | Rename the handshake JSON fields: `v`, `suites`, `suite`, `pk`, `sid`, `ct`. See below. |
 | `veilgate.min-level` | `3` | Minimum NIST level a client must negotiate: `3` or `5`. |
-| `veilgate.protected-paths` | none | Patterns (`/api/auth/**`) reachable only through the tunnel. Plain requests get `403 tunnel_required`. |
+| `veilgate.protected-paths` | none | Patterns (`/api/auth/**`) reachable only through the tunnel. Plain requests get `403` with an empty body. |
 | `veilgate.session-store` | `memory` | `memory` for one instance, `redis` for several. |
 | `veilgate.session-ttl` | `24h` | Idle lifetime of an authenticated session. |
 | `veilgate.pending-ttl` | `60s` | Lifetime of a session that has not yet sent a valid record. |
 | `veilgate.seen-max` | `1024` | Replay window, in counters per session. |
-| `veilgate.max-body-size` | `1048576` | Largest tunnelled request body, in bytes. |
+| `veilgate.max-body-size` | `1048576` | Largest tunnelled request body, in bytes. Raise it for file uploads; each request is held in memory once. |
 | `veilgate.lockout.max-failures` | `10` | Failed records per client address before `429`. `0` disables. |
 | `veilgate.lockout.duration` | `15m` | Counting window and lock duration. |
 | `veilgate.cors.allowed-origins` | none | Origins allowed to call the tunnel endpoints from a browser (`*` for any). |
@@ -110,7 +113,7 @@ veilgate:
   base-path: /gw
   open-path: /handshake        # full path /gw/handshake (default /open)
   call-path: /tunnel           # full path /gw/tunnel     (default /call)
-  session-header: X-Sess       # default X-PQ-Session
+  session-header: X-Sess       # default: none, the session id travels in the body
   fields:                      # defaults equal the names below
     v: ver
     suites: algs
@@ -329,7 +332,7 @@ the protocol.
 
 ## Releasing
 
-Pushing a tag `v<version>` (for example `v0.2.0`) runs `.github/workflows/release.yml`: it builds,
+Pushing a tag `v<version>` (for example `v0.3.0`) runs `.github/workflows/release.yml`: it builds,
 publishes the three artifacts to Maven Central with that version, and attaches the jars to a GitHub
 Release. It needs these repository secrets and stops with an error if one is missing:
 

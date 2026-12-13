@@ -29,8 +29,8 @@ public enum Suite {
     public int publicKeyLength() { return publicKeyLength; }
     public int cipherTextLength() { return cipherTextLength; }
 
-    /** Key-schedule label: {@code "veilgate v1 " + id}. */
-    public byte[] label() { return ("veilgate v1 " + id).getBytes(StandardCharsets.UTF_8); }
+    /** Key-schedule label: {@code "veilgate v2 " + id}. */
+    public byte[] label() { return ("veilgate v2 " + id).getBytes(StandardCharsets.UTF_8); }
 
     public static Optional<Suite> byId(String id) {
         return Arrays.stream(values()).filter(s -> s.id.equals(id)).findFirst();

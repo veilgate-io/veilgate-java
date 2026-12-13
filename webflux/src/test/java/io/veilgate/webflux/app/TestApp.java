@@ -79,9 +79,55 @@ public class TestApp {
                     .header("Location", "/account/42").header("X-Multi", "a").header("X-Multi", "b").body(Map.of("ok", true)));
         }
 
+        /** A download: bytes that are not text. */
+        @org.springframework.web.bind.annotation.GetMapping(value = "/file", produces = "image/png")
+        Mono<byte[]> file() { return Mono.just(FILE); }
+
+        /** A multipart upload, read the way an application reads one. */
+        @org.springframework.web.bind.annotation.PostMapping("/upload")
+        Mono<Map<String, Object>> upload(@org.springframework.web.bind.annotation.RequestPart("title") org.springframework.http.codec.multipart.FormFieldPart title,
+                @org.springframework.web.bind.annotation.RequestPart("file") org.springframework.http.codec.multipart.FilePart file) {
+            return org.springframework.core.io.buffer.DataBufferUtils.join(file.content()).map(buf -> {
+                byte[] bytes = new byte[buf.readableByteCount()];
+                buf.read(bytes);
+                org.springframework.core.io.buffer.DataBufferUtils.release(buf);
+                return Map.<String, Object>of("title", title.value(), "name", file.filename(), "sha", sha(bytes));
+            });
+        }
+
+        /** A raw upload. */
+        @org.springframework.web.bind.annotation.PostMapping("/blob")
+        Mono<Map<String, Object>> blob(@RequestBody byte[] body,
+                @org.springframework.web.bind.annotation.RequestHeader("Content-Type") String type) {
+            return Mono.just(Map.of("type", type, "sha", sha(body)));
+        }
+
+        @org.springframework.web.bind.annotation.GetMapping("/rows/all")
+        Mono<Map<String, Object>> rows() {
+            return Mono.just(Map.of("rows", java.util.Collections.nCopies(400, "the same words again and again")));
+        }
+
         @org.springframework.web.bind.annotation.GetMapping("/size")
         Mono<Map<String, Object>> size(@org.springframework.web.bind.annotation.RequestParam int n) {
             return Mono.just(Map.of("data", "x".repeat(n)));
+        }
+    }
+
+    public static final byte[] FILE = fileBytes();
+
+    private static byte[] fileBytes() {
+        byte[] bytes = new byte[5000];
+        new java.util.Random(7).nextBytes(bytes);
+        byte[] head = { (byte) 0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, (byte) 0xff, (byte) 0xd8, 0x00, (byte) 0x80 };
+        System.arraycopy(head, 0, bytes, 0, head.length);
+        return bytes;
+    }
+
+    public static String sha(byte[] bytes) {
+        try {
+            return java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes));
+        } catch (java.security.NoSuchAlgorithmException e) {
+            throw new IllegalStateException(e);
         }
     }
 }

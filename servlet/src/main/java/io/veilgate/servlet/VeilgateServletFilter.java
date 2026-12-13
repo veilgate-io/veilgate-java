@@ -25,6 +25,8 @@ import com.fasterxml.jackson.databind.node.TextNode;
 import io.veilgate.config.PathGlobs;
 import io.veilgate.config.VeilgateProperties;
 import io.veilgate.config.VeilgateTokenProvider;
+import io.veilgate.crypto.Envelope;
+import io.veilgate.crypto.Channels;
 import io.veilgate.crypto.HybridKem;
 import io.veilgate.crypto.KeySchedule;
 import io.veilgate.crypto.Records;
@@ -74,7 +76,8 @@ public class VeilgateServletFilter implements Filter {
     static final String SEALING_ATTRIBUTE = VeilgateServletFilter.class.getName() + ".sealing";
 
     private static final System.Logger LOG = System.getLogger(VeilgateServletFilter.class.getName());
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+    private static final int SID_BYTES = 16;
     private static final int MAX_HELLO_BYTES = 16 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS");
     static final ObjectMapper JSON = new ObjectMapper();
@@ -83,7 +86,7 @@ public class VeilgateServletFilter implements Filter {
 
     private record State(VeilgateProperties props, SyncSessionStore store, VeilgateTokenProvider tokens, HybridKem kem,
             String openPath, String callPath, String wsPath, List<Suite> allowed, PathGlobs protectedPaths,
-            HandshakeLimiter handshakes, Set<String> outerHeaders, String relaySecret) {}
+            HandshakeLimiter handshakes, Set<String> outerHeaders, String relaySecret, PathGlobs compress) {}
 
     private final SecureRandom random = new SecureRandom();
     private volatile State state;
@@ -106,7 +109,7 @@ public class VeilgateServletFilter implements Filter {
         return new State(props, store, tokens, kem, base + segment(props.getOpenPath()), base + segment(props.getCallPath()),
                 base + segment(props.getWsPath()), allowed, new PathGlobs(props.getProtectedPaths()),
                 new HandshakeLimiter(props.getHandshakeLimit().getMax(), props.getHandshakeLimit().getWindow()), outer,
-                relaySecret());
+                relaySecret(), new PathGlobs(props.getCompress() == null ? List.of() : props.getCompress()));
     }
 
     /** Marks the WebSocket relay's own loopback requests; never leaves this process and the loopback connection. */
@@ -127,7 +130,8 @@ public class VeilgateServletFilter implements Filter {
      * Reads the settings from init-params when the filter was created with the no-arg constructor:
      * {@code token} or {@code token-env}, {@code enabled}, {@code base-path}, {@code min-level},
      * {@code protected-paths}, {@code forward}, {@code allowed-origins}, {@code max-body-size},
-     * {@code previous-tokens}, {@code pad}, {@code outer-headers} ({@code -} for none), {@code handshake-limit}.
+     * {@code previous-tokens}, {@code pad}, {@code outer-headers} ({@code -} for none), {@code handshake-limit},
+     * {@code session-header}, {@code error-codes}, {@code inherit-headers}, {@code compress}.
      * Sessions are kept in memory.
      */
     @Override
@@ -160,6 +164,10 @@ public class VeilgateServletFilter implements Filter {
             if ((v = param(config, "previous-tokens")) != null) props.setPreviousTokens(list(v));
             if ((v = param(config, "pad")) != null) props.setPad(Integer.parseInt(v));
             if ((v = param(config, "outer-headers")) != null) props.setOuterHeaders(v.equals("-") ? List.of() : list(v));
+            if ((v = param(config, "session-header")) != null) props.setSessionHeader(v.equals("-") ? "" : v);
+            if ((v = param(config, "error-codes")) != null) props.setErrorCodes(Boolean.parseBoolean(v));
+            if ((v = param(config, "inherit-headers")) != null) props.setInheritHeaders(Boolean.parseBoolean(v));
+            if ((v = param(config, "compress")) != null) props.setCompress(list(v));
             if ((v = param(config, "handshake-limit")) != null) props.getHandshakeLimit().setMax(Integer.parseInt(v));
             String token = param(config, "token");
             String env = param(config, "token-env");
@@ -216,13 +224,13 @@ public class VeilgateServletFilter implements Filter {
             applyCors(s, request, response);
             String method = request.getMethod();
             if ("OPTIONS".equals(method)) { preflight(response, s.props.getSessionHeader()); return; }
-            if (!"POST".equals(method)) { error(response, 405, "method_not_allowed"); return; }
+            if (!"POST".equals(method)) { error(s, response, 405, "method_not_allowed"); return; }
             if (hello) hello(s, request, response); else call(s, request, response, chain);
             return;
         }
         if (path.equals(s.wsPath) && "websocket".equalsIgnoreCase(request.getHeader("Upgrade"))) {
             String client = clientKey(request);
-            if (locked(s, client)) { error(response, 429, "locked"); return; }
+            if (locked(s, client)) { error(s, response, 429, "locked"); return; }
             String local = (request.isSecure() ? "wss" : "ws") + "://127.0.0.1:" + request.getLocalPort() + context;
             chain.doFilter(new InternalHeaders(request, java.util.Map.of(
                     VeilgateWebSocketEndpoint.CLIENT_HEADER, client, VeilgateWebSocketEndpoint.LOCAL_HEADER, local)), response);
@@ -240,7 +248,7 @@ public class VeilgateServletFilter implements Filter {
         // raw path and against the path the container decoded and normalised.
         String decoded = request.getServletPath() + (request.getPathInfo() == null ? "" : request.getPathInfo());
         if (s.protectedPaths.matches(path) || s.protectedPaths.matches(decoded)) {
-            error(response, 403, "tunnel_required");
+            bare(response, 403);   // no body: nothing says why
             return;
         }
         chain.doFilter(plain, response);
@@ -286,14 +294,35 @@ public class VeilgateServletFilter implements Filter {
 
     private void hello(State s, HttpServletRequest request, HttpServletResponse response) throws IOException {
         String client = clientKey(request);
-        if (locked(s, client)) { error(response, 429, "locked"); return; }
-        if (!s.handshakes.allow(client)) { error(response, 429, "rate_limited"); return; }
+        if (locked(s, client)) { error(s, response, 429, "locked"); return; }
+        if (!s.handshakes.allow(client)) { error(s, response, 429, "rate_limited"); return; }
         byte[] body = readBody(request, MAX_HELLO_BYTES);
-        if (body == null) { error(response, 413, "too_large"); return; }
+        if (body == null) { error(s, response, 413, "too_large"); return; }
+        if (body.length < Envelope.MIN_LENGTH) { error(s, response, 400, "bad_request"); return; }
         VeilgateProperties.Fields fields = s.props.getFields();
+        // The envelope opens only with a token this server accepts; which one tells us the client's token.
+        String token = null;
+        Envelope.Keys envelope = null;
+        byte[] opened = null;
+        for (String candidate : TokenGenerations.tokens(s.tokens, s.props)) {
+            Envelope.Keys keys = Envelope.keys(candidate);
+            try {
+                opened = Envelope.open(keys.c2s(), Envelope.requestAad(), body);
+                token = candidate;
+                envelope = keys;
+                break;
+            } catch (GeneralSecurityException e) {
+                // not sealed with this token: try the next one
+            }
+        }
+        if (token == null) {
+            s.store.recordFailure(client, s.props.getLockout().getDuration());
+            error(s, response, 401, "unauthorized");
+            return;
+        }
         JsonNode req;
-        try { req = JSON.readTree(body); } catch (IOException e) { req = null; }
-        if (req == null || req.path(fields.getV()).asInt(-1) != VERSION || !req.path(fields.getSuites()).isArray()) { error(response, 400, "bad_request"); return; }
+        try { req = JSON.readTree(opened); } catch (IOException e) { req = null; }
+        if (req == null || req.path(fields.getV()).asInt(-1) != VERSION || !req.path(fields.getSuites()).isArray()) { error(s, response, 400, "bad_request"); return; }
         List<String> offered = new ArrayList<>();
         req.path(fields.getSuites()).forEach(n -> offered.add(n.asText()));
         // The client's most-preferred suite that meets our minimum level.
@@ -303,7 +332,7 @@ public class VeilgateServletFilter implements Filter {
             Suite wanted = pick.orElse(s.allowed.get(0));
             ObjectNode body426 = JSON.createObjectNode();
             body426.put("error", "suite_required").put(fields.getSuite(), wanted.id());
-            writeJson(response, 426, body426);
+            writeSealed(s, response, 426, envelope, body, body426);
             return;
         }
         Suite suite = pick.get();
@@ -313,38 +342,60 @@ public class VeilgateServletFilter implements Filter {
             pk = Base64.getDecoder().decode(req.path(fields.getPk()).asText(""));
             enc = s.kem.encapsulate(suite, pk);
         } catch (IllegalArgumentException e) {
-            error(response, 400, "bad_request");
+            error(s, response, 400, "bad_request");
             return;
         }
         byte[] sidBytes = new byte[16];
         random.nextBytes(sidBytes);
         String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(sidBytes);
-        // One key set per accepted token: the client's first record shows which token it holds.
-        List<String> tokens = TokenGenerations.tokens(s.tokens, s.props);
-        for (int n = 0; n < tokens.size(); n++) {
-            KeySchedule.Keys keys = KeySchedule.derive(suite, enc.sharedSecret(), tokens.get(n), pk, enc.cipherText());
-            s.store.create(TokenGenerations.key(sid, n), new SessionData(suite.id(), keys.c2s(), keys.s2c(), keys.chan(), false),
-                    s.props.getPendingTtl());
-        }
+        // The envelope has shown which token the client holds: one key set, derived from that token.
+        KeySchedule.Keys keys = KeySchedule.derive(suite, enc.sharedSecret(), token, pk, enc.cipherText());
+        s.store.create(sid, new SessionData(suite.id(), keys.c2s(), keys.s2c(), keys.chan(), false), s.props.getPendingTtl());
         ObjectNode res = JSON.createObjectNode();
         res.put(fields.getV(), VERSION).put(fields.getSuite(), suite.id()).put(fields.getSid(), sid)
                 .put(fields.getCt(), Base64.getEncoder().encodeToString(enc.cipherText()));
-        writeJson(response, 200, res);
+        writeSealed(s, response, 200, envelope, body, res);
+    }
+
+    /** Answer a handshake inside the envelope, bound to the request it answers. */
+    private static void writeSealed(State s, HttpServletResponse response, int status, Envelope.Keys envelope,
+            byte[] request, JsonNode json) throws IOException {
+        byte[] sealed = Envelope.seal(envelope.s2c(), Envelope.responseAad(request),
+                Channels.padJson(JSON.writeValueAsBytes(json), s.props.getPad()));
+        response.setStatus(status);
+        response.setContentType("application/octet-stream");
+        response.setContentLength(sealed.length);
+        response.setHeader("Cache-Control", "no-store");
+        response.getOutputStream().write(sealed);
+        response.flushBuffer();
     }
 
     // ---------------------------------------------------------------- /call
 
     private void call(State s, HttpServletRequest request, HttpServletResponse response, FilterChain chain)
             throws IOException, ServletException {
-        String sid = request.getHeader(s.props.getSessionHeader());
-        if (sid == null || sid.isEmpty() || sid.length() > 64) { error(response, 401, "pq_session"); return; }
         String client = clientKey(request);
-        if (locked(s, client)) { error(response, 429, "locked"); return; }
-        byte[] record = readBody(request, s.props.getMaxBodySize() + Records.MIN_LENGTH);
-        if (record == null) { error(response, 413, "too_large"); return; }
+        boolean header = !s.props.getSessionHeader().isEmpty();
+        String sid;
+        byte[] record;
+        if (header) {
+            sid = request.getHeader(s.props.getSessionHeader());
+            if (sid == null || sid.isEmpty() || sid.length() > 64) { error(s, response, 401, "pq_session"); return; }
+            if (locked(s, client)) { error(s, response, 429, "locked"); return; }
+            record = readBody(request, s.props.getMaxBodySize() + Records.MIN_LENGTH);
+            if (record == null) { error(s, response, 413, "too_large"); return; }
+        } else {
+            // No session header: the session id is the first 16 bytes of the body, the record follows.
+            byte[] body = readBody(request, s.props.getMaxBodySize() + Records.MIN_LENGTH + SID_BYTES);
+            if (body == null) { error(s, response, 413, "too_large"); return; }
+            if (body.length < SID_BYTES) { error(s, response, 401, "pq_session"); return; }
+            sid = Base64.getUrlEncoder().withoutPadding().encodeToString(Arrays.copyOfRange(body, 0, SID_BYTES));
+            if (locked(s, client)) { error(s, response, 429, "locked"); return; }
+            record = Arrays.copyOfRange(body, SID_BYTES, body.length);
+        }
         List<Candidate> found = candidates(s, sid);
-        if (found.isEmpty()) { error(response, 401, "pq_session"); return; }
-        if (record.length < Records.MIN_LENGTH) { error(response, 400, "bad_request"); return; }
+        if (found.isEmpty()) { error(s, response, 401, "pq_session"); return; }
+        if (record.length < Records.MIN_LENGTH) { error(s, response, 400, "bad_request"); return; }
         byte[] plain = null;
         Candidate used = null;
         for (Candidate c : found) {
@@ -360,18 +411,19 @@ public class VeilgateServletFilter implements Filter {
             // Wrong token or tampering. Never-authenticated sessions are burned; count the failure.
             for (Candidate c : found) if (!c.session().authenticated()) s.store.delete(c.key());
             s.store.recordFailure(client, s.props.getLockout().getDuration());
-            error(response, 401, "unauthorized");
+            error(s, response, 401, "unauthorized");
             return;
         }
         // The client has shown which token it holds: the key sets of the other tokens are no longer needed.
         for (Candidate c : found) if (c != used) s.store.delete(c.key());
         long counter = Records.counter(record);
         if (!s.store.acceptCounter(used.key(), counter, s.props.getSeenMax(), s.props.getSessionTtl())) {
-            error(response, 409, "pq_replay");
+            error(s, response, 409, "pq_replay");
             return;
         }
         restore(s, request, response, chain,
-                new SealingResponse(response, s.store, used.key(), used.session().s2c(), counter, s.props.getPad(), s.outerHeaders), plain);
+                new SealingResponse(response, s.store, used.key(), used.session().s2c(), counter, s.props.getPad(), s.outerHeaders,
+                        s.props.isErrorCodes()), plain);
     }
 
     /** One key set a record of a session may be sealed with, under its store key. */
@@ -394,7 +446,14 @@ public class VeilgateServletFilter implements Filter {
     private void restore(State s, HttpServletRequest request, HttpServletResponse response, FilterChain chain,
             SealingResponse sealing, byte[] plain) throws IOException, ServletException {
         JsonNode msg;
-        try { msg = JSON.readTree(plain); } catch (IOException e) { msg = null; }
+        byte[] raw = null;
+        try {
+            Records.Message message = Records.message(plain);
+            raw = message.body();
+            msg = JSON.readTree(message.head());
+        } catch (IOException | IllegalArgumentException e) {
+            msg = null;
+        }
         String method = msg == null ? "" : msg.path("m").asText("GET").toUpperCase();
         String target = msg == null ? "" : msg.path("p").asText("");
         if (msg == null || !msg.isObject() || !METHODS.contains(method) || !target.startsWith("/") || target.startsWith("//")) {
@@ -404,10 +463,14 @@ public class VeilgateServletFilter implements Filter {
         boolean forward = s.props.getServlet().isForward();
         TunnelRequest inner;
         try {
+            // A raw body (a file, a multipart form) is handed on byte for byte; a JSON value is serialised.
             JsonNode b = msg.get("b");
-            byte[] body = b == null || b.isNull() ? null : JSON.writeValueAsBytes(b);
+            byte[] body = raw != null ? raw : b == null || b.isNull() ? null : JSON.writeValueAsBytes(b);
             inner = new TunnelRequest(request, sealing, method, target, msg.path("h"), body, forward,
-                    s.props.getSessionHeader());
+                    s.props.getSessionHeader(), raw != null, s.props.isInheritHeaders());
+            // The client can read a compressed response (z) and this path is declared compressible.
+            int q = target.indexOf('?');
+            sealing.compress(msg.path("z").asInt(0) == 1 && s.compress.matches(q < 0 ? target : target.substring(0, q)));
         } catch (IllegalArgumentException | JsonProcessingException e) {
             sealing.seal(400, errorBody("bad_request"));
             return;
@@ -484,8 +547,17 @@ public class VeilgateServletFilter implements Filter {
         return ("{\"error\":" + TextNode.valueOf(error) + "}").getBytes(StandardCharsets.UTF_8);
     }
 
-    private static void error(HttpServletResponse response, int status, String code) throws IOException {
-        writeJson(response, status, JSON.createObjectNode().put("error", code));
+    /** A plaintext error of the tunnel endpoints: its code, or the bare status when error codes are switched off. */
+    private static void error(State s, HttpServletResponse response, int status, String code) throws IOException {
+        if (s.props.isErrorCodes()) writeJson(response, status, JSON.createObjectNode().put("error", code));
+        else bare(response, status);
+    }
+
+    static void bare(HttpServletResponse response, int status) throws IOException {
+        response.setStatus(status);
+        response.setContentLength(0);
+        response.setHeader("Cache-Control", "no-store");
+        response.flushBuffer();
     }
 
     static void writeJson(HttpServletResponse response, int status, JsonNode body) throws IOException {
@@ -512,7 +584,7 @@ public class VeilgateServletFilter implements Filter {
 
     private static void preflight(HttpServletResponse response, String sessionHeader) {
         response.setHeader("Access-Control-Allow-Methods", "POST");
-        response.setHeader("Access-Control-Allow-Headers", "Content-Type, " + sessionHeader);
+        response.setHeader("Access-Control-Allow-Headers", sessionHeader.isEmpty() ? "Content-Type" : "Content-Type, " + sessionHeader);
         response.setHeader("Access-Control-Max-Age", "600");
         response.setStatus(204);
     }

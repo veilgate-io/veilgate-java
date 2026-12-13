@@ -14,7 +14,7 @@ import io.veilgate.webflux.app.TestApp;
 import io.veilgate.webflux.client.TestKem;
 import io.veilgate.webflux.client.TunnelClient;
 
-/** Default naming (base {@code /pq}, open {@code /open}, call {@code /call}, header {@code X-PQ-Session}). */
+/** Default naming (base {@code /pq}, open {@code /open}, call {@code /call}, session id in the call body). */
 @SpringBootTest(classes = TestApp.class, webEnvironment = SpringBootTest.WebEnvironment.RANDOM_PORT, properties = {
         "veilgate.token=" + TunnelTestSupport.TOKEN })
 class DefaultModeTest extends TunnelTestSupport {
@@ -31,7 +31,6 @@ class DefaultModeTest extends TunnelTestSupport {
         assertThat(r.body().path("query").asText()).isEqualTo("a=1");
         assertThat(r.body().path("headers").path("authorization").asText()).isEqualTo("Bearer inner");
         // The outer session header does not reach the application.
-        assertThat(r.body().path("headers").has("x-pq-session")).isFalse();
 
         assertThat(c.call("POST", "/echo", Map.of("k", "v"), Map.of()).status()).isEqualTo(200);
     }

@@ -48,6 +48,7 @@ import com.fasterxml.jackson.databind.node.TextNode;
 import io.veilgate.config.VeilgateProperties;
 import io.veilgate.config.VeilgateTokenProvider;
 import io.veilgate.crypto.Channels;
+import io.veilgate.crypto.Envelope;
 import io.veilgate.crypto.HybridKem;
 import io.veilgate.crypto.KeySchedule;
 import io.veilgate.crypto.Records;
@@ -71,7 +72,8 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
 
     /** Default name of the session header; the actual name is {@code veilgate.session-header}. */
     public static final String SESSION_HEADER = "X-PQ-Session";
-    private static final int VERSION = 1;
+    private static final int VERSION = 2;
+    private static final int SID_BYTES = 16;
     private static final int MAX_HELLO_BYTES = 16 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS");
     /** Headers a tunnelled request may not set: they describe the outer hop, not the inner request. */
@@ -94,6 +96,7 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
     private final Set<String> hopHeaders;
     private final List<Suite> allowed;
     private final List<PathPattern> protectedPaths;
+    private final io.veilgate.config.PathGlobs compress;
     private final HandshakeLimiter handshakes;
     private final Set<String> outerHeaders;
     private final String wsPath;
@@ -124,6 +127,7 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
             throw new IllegalArgumentException("veilgate.min-level " + props.getMinLevel() + " excludes every suite (use 3 or 5)");
         }
         this.protectedPaths = props.getProtectedPaths().stream().map(PathPatternParser.defaultInstance::parse).toList();
+        this.compress = new io.veilgate.config.PathGlobs(props.getCompress() == null ? List.of() : props.getCompress());
         this.wsPath = base + segment(props.getWsPath());
         byte[] secret = new byte[32];
         random.nextBytes(secret);
@@ -182,7 +186,7 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         }
         // Sensitive endpoints may be declared tunnel-only: refuse them in plaintext.
         for (PathPattern p : protectedPaths) {
-            if (p.matches(path)) return error(exchange, HttpStatus.FORBIDDEN, "tunnel_required");
+            if (p.matches(path)) return bare(exchange.getResponse(), HttpStatus.FORBIDDEN);   // no body: nothing says why
         }
         return chain.filter(plain);
     }
@@ -195,17 +199,39 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
             if (isLocked) return error(exchange, HttpStatus.TOO_MANY_REQUESTS, "locked");
             if (!handshakes.allow(client)) return error(exchange, HttpStatus.TOO_MANY_REQUESTS, "rate_limited");
             return readBody(exchange, MAX_HELLO_BYTES).flatMap(body -> {
+                if (body.length < Envelope.MIN_LENGTH) return badRequest(exchange);
+                // The envelope opens only with a token this server accepts; which one tells us the client's token.
+                String token = null;
+                Envelope.Keys keys = null;
+                byte[] opened = null;
+                for (String candidate : TokenGenerations.tokens(tokens, props)) {
+                    Envelope.Keys k = Envelope.keys(candidate);
+                    try {
+                        opened = Envelope.open(k.c2s(), Envelope.requestAad(), body);
+                        token = candidate;
+                        keys = k;
+                        break;
+                    } catch (GeneralSecurityException e) {
+                        // not sealed with this token: try the next one
+                    }
+                }
+                if (token == null) {
+                    return store.recordFailure(client, props.getLockout().getDuration())
+                            .then(Mono.defer(() -> error(exchange, HttpStatus.UNAUTHORIZED, "unauthorized")));
+                }
+                String held = token;
+                Envelope.Keys envelope = keys;
                 JsonNode req;
-                try { req = JSON.readTree(body); } catch (Exception e) { return badRequest(exchange); }
+                try { req = JSON.readTree(opened); } catch (Exception e) { return badRequest(exchange); }
                 if (req == null || req.path(fields.getV()).asInt(-1) != VERSION || !req.path(fields.getSuites()).isArray()) return badRequest(exchange);
                 List<String> offered = new ArrayList<>();
                 req.path(fields.getSuites()).forEach(n -> offered.add(n.asText()));
                 // The client's most-preferred suite that meets our minimum level.
                 Optional<Suite> pick = offered.stream().map(Suite::byId).flatMap(Optional::stream).filter(allowed::contains).findFirst();
-                if (pick.isEmpty()) return suiteRequired(exchange, allowed.get(0));
+                if (pick.isEmpty()) return suiteRequired(exchange, allowed.get(0), envelope, body);
                 Suite suite = pick.get();
                 // The client sent the public key of its FIRST preference; if we chose another suite it must resend.
-                if (!suite.id().equals(offered.get(0))) return suiteRequired(exchange, suite);
+                if (!suite.id().equals(offered.get(0))) return suiteRequired(exchange, suite, envelope, body);
                 byte[] pk;
                 HybridKem.Encapsulation enc;
                 try {
@@ -220,38 +246,52 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 ObjectNode res = JSON.createObjectNode();
                 res.put(fields.getV(), VERSION).put(fields.getSuite(), suite.id()).put(fields.getSid(), sid)
                         .put(fields.getCt(), Base64.getEncoder().encodeToString(enc.cipherText()));
-                // One key set per accepted token: the client's first record shows which token it holds.
-                List<String> accepted = TokenGenerations.tokens(tokens, props);
-                return Flux.range(0, accepted.size())
-                        .concatMap(n -> {
-                            KeySchedule.Keys keys = KeySchedule.derive(suite, enc.sharedSecret(), accepted.get(n), pk, enc.cipherText());
-                            return store.create(TokenGenerations.key(sid, n),
-                                    new SessionData(suite.id(), keys.c2s(), keys.s2c(), keys.chan(), false), props.getPendingTtl());
-                        })
-                        .then(Mono.defer(() -> json(exchange, HttpStatus.OK, res)));
+                // The envelope has shown which token the client holds: one key set, derived from that token.
+                KeySchedule.Keys session = KeySchedule.derive(suite, enc.sharedSecret(), held, pk, enc.cipherText());
+                return store.create(sid, new SessionData(suite.id(), session.c2s(), session.s2c(), session.chan(), false), props.getPendingTtl())
+                        .then(Mono.defer(() -> sealed(exchange, HttpStatus.OK, envelope, body, res)));
             });
         }).onErrorResume(DataBufferLimitException.class, e -> error(exchange, HttpStatus.PAYLOAD_TOO_LARGE, "too_large"));
     }
 
-    private Mono<Void> suiteRequired(ServerWebExchange exchange, Suite suite) {
+    private Mono<Void> suiteRequired(ServerWebExchange exchange, Suite suite, Envelope.Keys envelope, byte[] request) {
         ObjectNode body = JSON.createObjectNode();
         body.put("error", "suite_required").put(fields.getSuite(), suite.id());
-        return json(exchange, HttpStatus.UPGRADE_REQUIRED, body);
+        return sealed(exchange, HttpStatus.UPGRADE_REQUIRED, envelope, request, body);
+    }
+
+    /** Answer a handshake inside the envelope, bound to the request it answers. */
+    private Mono<Void> sealed(ServerWebExchange exchange, HttpStatus status, Envelope.Keys envelope, byte[] request, JsonNode json) {
+        ServerHttpResponse response = exchange.getResponse();
+        byte[] bytes = Envelope.seal(envelope.s2c(), Envelope.responseAad(request),
+                Channels.padJson(json.toString().getBytes(StandardCharsets.UTF_8), props.getPad()));
+        response.setStatusCode(status);
+        response.getHeaders().setContentType(MediaType.APPLICATION_OCTET_STREAM);
+        response.getHeaders().setContentLength(bytes.length);
+        response.getHeaders().setCacheControl("no-store");
+        return response.writeWith(Mono.just(response.bufferFactory().wrap(bytes)));
     }
 
     // ---------------------------------------------------------------- /call
 
     private Mono<Void> call(ServerWebExchange exchange, WebFilterChain chain) {
-        String sid = exchange.getRequest().getHeaders().getFirst(sessionHeader);
-        if (sid == null || sid.isEmpty() || sid.length() > 64) return error(exchange, HttpStatus.UNAUTHORIZED, "pq_session");
+        boolean header = !sessionHeader.isEmpty();
+        String named = header ? exchange.getRequest().getHeaders().getFirst(sessionHeader) : null;
+        if (header && (named == null || named.isEmpty() || named.length() > 64)) return error(exchange, HttpStatus.UNAUTHORIZED, "pq_session");
         String client = clientKey(exchange);
         return locked(client).flatMap(isLocked -> {
             if (isLocked) return error(exchange, HttpStatus.TOO_MANY_REQUESTS, "locked");
-            return readBody(exchange, props.getMaxBodySize() + Records.MIN_LENGTH)
+            return readBody(exchange, props.getMaxBodySize() + Records.MIN_LENGTH + (header ? 0 : SID_BYTES))
                     .onErrorResume(DataBufferLimitException.class, e -> Mono.just(TOO_LARGE))
-                    .flatMap(record -> record == TOO_LARGE
-                            ? error(exchange, HttpStatus.PAYLOAD_TOO_LARGE, "too_large")
-                            : candidates(sid).flatMap(found -> open(exchange, chain, client, found, record)));
+                    .flatMap(body -> {
+                        if (body == TOO_LARGE) return error(exchange, HttpStatus.PAYLOAD_TOO_LARGE, "too_large");
+                        if (header) return candidates(named).flatMap(found -> open(exchange, chain, client, found, body));
+                        // No session header: the session id is the first 16 bytes of the body, the record follows.
+                        if (body.length < SID_BYTES) return error(exchange, HttpStatus.UNAUTHORIZED, "pq_session");
+                        String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(java.util.Arrays.copyOfRange(body, 0, SID_BYTES));
+                        byte[] record = java.util.Arrays.copyOfRange(body, SID_BYTES, body.length);
+                        return candidates(sid).flatMap(found -> open(exchange, chain, client, found, record));
+                    });
         });
     }
 
@@ -292,12 +332,22 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
             long requestCounter, byte[] plain) {
         SealingResponse sealing = new SealingResponse(exchange.getResponse(), sid, session.s2c(), requestCounter);
         JsonNode msg;
-        try { msg = JSON.readTree(plain); } catch (Exception e) { msg = null; }
+        byte[] raw = null;
+        try {
+            Records.Message message = Records.message(plain);
+            raw = message.body();
+            msg = JSON.readTree(message.head());
+        } catch (Exception e) {
+            msg = null;
+        }
         String method = msg == null ? "" : msg.path("m").asText("GET").toUpperCase();
         String target = msg == null ? "" : msg.path("p").asText("");
-        if (msg == null || !METHODS.contains(method) || !target.startsWith("/") || target.startsWith("//")) {
+        if (msg == null || !msg.isObject() || !METHODS.contains(method) || !target.startsWith("/") || target.startsWith("//")) {
             return sealing.seal(400, errorBody("bad_request"));
         }
+        // The client can read a compressed response (z) and this path is declared compressible.
+        int query = target.indexOf('?');
+        sealing.compress = msg.path("z").asInt(0) == 1 && compress.matches(query < 0 ? target : target.substring(0, query));
         URI uri;
         try {
             uri = innerUri(exchange.getRequest().getURI(), target);
@@ -307,16 +357,24 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         JsonNode b = msg.get("b");
         byte[] body;
         try {
-            body = b == null || b.isNull() ? null : JSON.writeValueAsBytes(b);
+            // A raw body (a file, a multipart form) is handed on byte for byte; a JSON value is serialised.
+            body = raw != null ? raw : b == null || b.isNull() ? null : JSON.writeValueAsBytes(b);
         } catch (JsonProcessingException e) {
             return sealing.seal(400, errorBody("bad_request"));
         }
         JsonNode h = msg.path("h");
+        boolean rawBody = raw != null;
         ServerHttpRequest mutated = exchange.getRequest().mutate()
                 .method(HttpMethod.valueOf(method))
                 .uri(uri)
                 .headers(headers -> {
-                    headers.remove(sessionHeader);
+                    if (!props.isInheritHeaders()) {
+                        // Strict mode: nothing of the outer request reaches the application except its Host.
+                        String host = headers.getFirst(HttpHeaders.HOST);
+                        headers.clear();
+                        if (host != null) headers.set(HttpHeaders.HOST, host);
+                    }
+                    if (!sessionHeader.isEmpty()) headers.remove(sessionHeader);
                     headers.remove(HttpHeaders.CONTENT_LENGTH);
                     headers.remove(HttpHeaders.CONTENT_TYPE);
                     headers.remove(HttpHeaders.TRANSFER_ENCODING);
@@ -328,7 +386,9 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                         }
                     }
                     if (body != null) {
-                        if (headers.getFirst(HttpHeaders.CONTENT_TYPE) == null) headers.setContentType(MediaType.APPLICATION_JSON);
+                        if (headers.getFirst(HttpHeaders.CONTENT_TYPE) == null) {
+                            headers.setContentType(rawBody ? MediaType.APPLICATION_OCTET_STREAM : MediaType.APPLICATION_JSON);
+                        }
                         headers.setContentLength(body.length);
                     }
                 })
@@ -339,10 +399,60 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 return body == null ? Flux.empty() : Flux.defer(() -> Flux.just(exchange.getResponse().bufferFactory().wrap(body)));
             }
         };
-        return chain.filter(exchange.mutate().request(inner).response(sealing).build())
+        return chain.filter(new TunnelExchange(exchange.mutate().request(inner).response(sealing).build(), inner))
                 // No route, a thrown handler error…: still answer inside the tunnel.
                 .onErrorResume(e -> sealing.isSealed() ? Mono.error(e) : sealing.sealError(e))
                 .then(Mono.defer(() -> sealing.isSealed() ? Mono.empty() : sealing.seal(-1, null)));
+    }
+
+    private static final org.springframework.core.ResolvableType FORM_DATA = org.springframework.core.ResolvableType
+            .forClassWithGenerics(org.springframework.util.MultiValueMap.class, String.class, String.class);
+    private static final org.springframework.core.ResolvableType MULTIPART_DATA = org.springframework.core.ResolvableType
+            .forClassWithGenerics(org.springframework.util.MultiValueMap.class, String.class, org.springframework.http.codec.multipart.Part.class);
+    private static final List<org.springframework.http.codec.HttpMessageReader<?>> READERS =
+            org.springframework.http.codec.ServerCodecConfigurer.create().getReaders();
+
+    /**
+     * The exchange of a tunnelled request. Spring reads form fields and multipart parts once per
+     * exchange, from the request the exchange was created with, which here is the record. They
+     * are read from the restored request instead.
+     */
+    private static final class TunnelExchange extends org.springframework.web.server.ServerWebExchangeDecorator {
+        private final Mono<org.springframework.util.MultiValueMap<String, String>> form;
+        private final Mono<org.springframework.util.MultiValueMap<String, org.springframework.http.codec.multipart.Part>> multipart;
+
+        TunnelExchange(ServerWebExchange delegate, ServerHttpRequest inner) {
+            super(delegate);
+            this.form = read(inner, MediaType.APPLICATION_FORM_URLENCODED, FORM_DATA);
+            this.multipart = read(inner, MediaType.MULTIPART_FORM_DATA, MULTIPART_DATA);
+        }
+
+        @SuppressWarnings("unchecked")
+        private static <T> Mono<org.springframework.util.MultiValueMap<String, T>> read(ServerHttpRequest request, MediaType type,
+                org.springframework.core.ResolvableType target) {
+            Mono<org.springframework.util.MultiValueMap<String, T>> empty =
+                    Mono.just(org.springframework.util.CollectionUtils.unmodifiableMultiValueMap(new org.springframework.util.LinkedMultiValueMap<>()));
+            MediaType sent;
+            try {
+                sent = request.getHeaders().getContentType();
+            } catch (org.springframework.http.InvalidMediaTypeException e) {
+                return empty;
+            }
+            if (sent == null || !type.isCompatibleWith(sent)) return empty;
+            for (org.springframework.http.codec.HttpMessageReader<?> reader : READERS) {
+                if (reader.canRead(target, type)) {
+                    return ((org.springframework.http.codec.HttpMessageReader<org.springframework.util.MultiValueMap<String, T>>) reader)
+                            .readMono(target, request, Map.of()).switchIfEmpty(empty).cache();
+                }
+            }
+            return empty;
+        }
+
+        @Override
+        public Mono<org.springframework.util.MultiValueMap<String, String>> getFormData() { return form; }
+
+        @Override
+        public Mono<org.springframework.util.MultiValueMap<String, org.springframework.http.codec.multipart.Part>> getMultipartData() { return multipart; }
     }
 
     /** Normalise a configured path segment to a single leading slash and no trailing slash, so {@code base + segment} is clean. */
@@ -370,6 +480,8 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         private final byte[] s2c;
         private final long requestCounter;
         private final AtomicBoolean sealed = new AtomicBoolean();
+        /** Whether the response may be compressed before it is sealed (the client can read it, the path allows it). */
+        volatile boolean compress;
         /** What the application sets; carried inside the record instead of on the outer response. */
         private final HttpHeaders inner = new HttpHeaders();
 
@@ -421,7 +533,21 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
             int s = status > 0 ? status : set == null ? 200 : set.value();
             ObjectNode out = JSON.createObjectNode();
             out.put("s", s);
-            if (body != null && body.length > 0) out.set("b", bodyNode(body));
+            byte[] raw = null;
+            if (body != null && body.length > 0) {
+                if (status > 0) {
+                    out.set("b", bodyNode(body));
+                } else {
+                    // JSON as its value, text as a string; a file, an image or text in another charset as the bytes themselves.
+                    MediaType type = inner.getContentType();
+                    java.nio.charset.Charset charset = type == null ? null : type.getCharset();
+                    Records.BodyKind kind = charset != null && !StandardCharsets.UTF_8.equals(charset) ? Records.BodyKind.BYTES
+                            : Records.bodyKind(inner.getFirst(HttpHeaders.CONTENT_TYPE), body);
+                    if (kind == Records.BodyKind.JSON) out.set("b", bodyNode(body));
+                    else if (kind == Records.BodyKind.TEXT) out.put("b", new String(body, StandardCharsets.UTF_8));
+                    else raw = body;
+                }
+            }
             ServerHttpResponse outer = getDelegate();
             if (status <= 0) {
                 ObjectNode h = JSON.createObjectNode();
@@ -448,9 +574,17 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 if (!h.isEmpty()) out.set("h", h);
             }
             byte[] plain;
-            try { plain = Channels.padJson(JSON.writeValueAsBytes(out), props.getPad()); } catch (JsonProcessingException e) { return Mono.error(e); }
+            try {
+                byte[] message = JSON.writeValueAsBytes(out);
+                if (raw != null) message = Records.frame(message, raw);
+                if (compress) message = Records.deflate(message);
+                plain = Channels.padJson(message, props.getPad());
+            } catch (JsonProcessingException e) {
+                return Mono.error(e);
+            }
             // The session vanished while the application was working: make the client handshake again.
             Mono<Void> gone = Mono.defer(() -> {
+                if (!props.isErrorCodes()) return bare(outer, HttpStatus.UNAUTHORIZED);
                 byte[] bytes = "{\"error\":\"pq_session\"}".getBytes(StandardCharsets.UTF_8);
                 outer.setStatusCode(HttpStatus.UNAUTHORIZED);
                 outer.getHeaders().setContentType(MediaType.APPLICATION_JSON);
@@ -514,8 +648,17 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         return error(exchange, HttpStatus.BAD_REQUEST, "bad_request");
     }
 
+    /** A plaintext error of the tunnel endpoints: its code, or the bare status when error codes are switched off. */
     private Mono<Void> error(ServerWebExchange exchange, HttpStatus status, String code) {
+        if (!props.isErrorCodes()) return bare(exchange.getResponse(), status);
         return json(exchange, status, JSON.createObjectNode().put("error", code));
+    }
+
+    private static Mono<Void> bare(ServerHttpResponse response, HttpStatus status) {
+        response.setStatusCode(status);
+        response.getHeaders().setContentLength(0);
+        response.getHeaders().setCacheControl("no-store");
+        return response.setComplete();
     }
 
     private Mono<Void> json(ServerWebExchange exchange, HttpStatus status, JsonNode body) {
@@ -545,7 +688,7 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         ServerHttpResponse response = exchange.getResponse();
         HttpHeaders h = response.getHeaders();
         h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS, "POST");
-        h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, " + sessionHeader);
+        h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, sessionHeader.isEmpty() ? "Content-Type" : "Content-Type, " + sessionHeader);
         h.set(HttpHeaders.ACCESS_CONTROL_MAX_AGE, "600");
         response.setStatusCode(HttpStatus.NO_CONTENT);
         return response.setComplete();

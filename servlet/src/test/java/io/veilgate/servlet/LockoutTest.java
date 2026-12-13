@@ -26,17 +26,10 @@ class LockoutTest extends TunnelTestSupport {
         assertThat(good.call("GET", "/echo").status()).isEqualTo(200);
 
         for (int attempt = 1; attempt <= 3; attempt++) {
-            TunnelClient wrong = new TunnelClient(base(), "not-the-token").handshake();
-            byte[] record = wrong.seal("GET", "/echo", null, Map.of());
-            HttpResponse<byte[]> res = wrong.send(record);
+            // The handshake is sealed with the token: a wrong one is refused there, and counted.
+            HttpResponse<byte[]> res = new TunnelClient(base(), "not-the-token").hello(new TestKem(Suite.HYBRID_768), List.of("hybrid-768"));
             assertThat(res.statusCode()).as("attempt %d", attempt).isEqualTo(401);
             assertThat(TunnelClient.error(res)).isEqualTo("unauthorized");
-            if (attempt == 1) {
-                // The never-authenticated session was burned: its id is unknown now (and that is not a counted failure).
-                HttpResponse<byte[]> burned = wrong.send(wrong.seal("GET", "/echo", null, Map.of()));
-                assertThat(burned.statusCode()).isEqualTo(401);
-                assertThat(TunnelClient.error(burned)).isEqualTo("pq_session");
-            }
         }
 
         // Three failures from this address: locked, for the handshake and for calls, good token or not.

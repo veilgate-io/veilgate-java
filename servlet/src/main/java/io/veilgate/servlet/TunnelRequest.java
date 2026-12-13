@@ -40,18 +40,18 @@ import jakarta.servlet.http.HttpServletRequestWrapper;
 final class TunnelRequest extends HttpServletRequestWrapper {
 
     /** Outer headers that describe the record, not the inner request. */
-    private static final Set<String> OUTER_ONLY = Set.of("x-pq-session", "content-length", "content-type",
+    private static final Set<String> OUTER_ONLY = Set.of("content-length", "content-type",
             "transfer-encoding", "accept-encoding");
     /** Headers a tunnelled request may not set: they describe the outer hop. */
     private static final Set<String> HOP_HEADERS = Set.of("host", "content-length", "transfer-encoding", "connection",
-            "accept-encoding", "x-pq-session");
+            "accept-encoding");
     private static final String PATH_CHARS = "-._~!$&'()*+,;=:@/%";
     private static final String QUERY_CHARS = PATH_CHARS + "?";
 
     private final SealingResponse response;
     private final String method;
     private final String dispatchPath;
-    /** The configured session header (lower-cased): an outer-only header, like {@code x-pq-session}. */
+    /** The configured session header (lower-cased): an outer-only header; empty when the session id travels in the body. */
     private final String sessionHeaderLower;
     private final Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final byte[] body;
@@ -72,7 +72,7 @@ final class TunnelRequest extends HttpServletRequestWrapper {
 
     /** @throws IllegalArgumentException when the target is not a usable path */
     TunnelRequest(HttpServletRequest outer, SealingResponse response, String method, String target, JsonNode h, byte[] body,
-            boolean forward, String sessionHeader) {
+            boolean forward, String sessionHeader, boolean raw, boolean inheritHeaders) {
         super(outer);
         this.response = response;
         this.method = method;
@@ -101,6 +101,8 @@ final class TunnelRequest extends HttpServletRequestWrapper {
         for (Enumeration<String> names = outer.getHeaderNames(); names != null && names.hasMoreElements();) {
             String name = names.nextElement();
             String lower = name.toLowerCase(Locale.ROOT);
+            // Strict mode: nothing of the outer request reaches the application except its Host.
+            if (!inheritHeaders && !lower.equals("host")) continue;
             if (!OUTER_ONLY.contains(lower) && !lower.equals(sessionHeaderLower)) headers.put(name, Collections.list(outer.getHeaders(name)));
         }
         for (Iterator<Map.Entry<String, JsonNode>> it = h.fields(); it.hasNext();) {
@@ -112,7 +114,7 @@ final class TunnelRequest extends HttpServletRequestWrapper {
             }
         }
         if (body != null) {
-            headers.putIfAbsent("Content-Type", List.of("application/json"));
+            headers.putIfAbsent("Content-Type", List.of(raw ? "application/octet-stream" : "application/json"));
             headers.remove("Content-Length");
             headers.put("Content-Length", List.of(Integer.toString(body.length)));
         }
@@ -191,11 +193,58 @@ final class TunnelRequest extends HttpServletRequestWrapper {
                     }
                 }
             }
+            // Form fields of the body: a URL-encoded form, or the text fields of a multipart form.
+            String type = getContentType() == null ? "" : getContentType().toLowerCase(Locale.ROOT);
+            if (body != null && type.startsWith("application/x-www-form-urlencoded")) {
+                for (String pair : new String(body, StandardCharsets.UTF_8).split("&")) {
+                    if (pair.isEmpty()) continue;
+                    int eq = pair.indexOf('=');
+                    try {
+                        all.computeIfAbsent(formDecode(eq < 0 ? pair : pair.substring(0, eq)), k -> new ArrayList<>())
+                                .add(eq < 0 ? "" : formDecode(pair.substring(eq + 1)));
+                    } catch (IllegalArgumentException ignored) {
+                        // a malformed pair is dropped, like containers do
+                    }
+                }
+            } else if (type.startsWith("multipart/form-data")) {
+                try {
+                    for (jakarta.servlet.http.Part part : multipart()) {
+                        if (part.getSubmittedFileName() == null) {
+                            all.computeIfAbsent(part.getName(), k -> new ArrayList<>()).add(((Multipart.BytesPart) part).text());
+                        }
+                    }
+                } catch (IOException ignored) {
+                    // not a readable form: no fields, and getParts() reports the error
+                }
+            }
             Map<String, String[]> out = new LinkedHashMap<>();
             all.forEach((k, v) -> out.put(k, v.toArray(String[]::new)));
             parameters = Collections.unmodifiableMap(out);
         }
         return parameters;
+    }
+
+    private List<jakarta.servlet.http.Part> parts;
+
+    /** The parts of a multipart form that came through the tunnel, parsed on first use. */
+    private List<jakarta.servlet.http.Part> multipart() throws IOException {
+        if (parts == null) parts = Multipart.parse(body == null ? new byte[0] : body, Multipart.boundary(getContentType()));
+        return parts;
+    }
+
+    @Override
+    public java.util.Collection<jakarta.servlet.http.Part> getParts() throws IOException, jakarta.servlet.ServletException {
+        String type = getContentType();
+        if (type == null || !type.toLowerCase(Locale.ROOT).startsWith("multipart/form-data")) {
+            throw new jakarta.servlet.ServletException("the request is not multipart/form-data");
+        }
+        return multipart();
+    }
+
+    @Override
+    public jakarta.servlet.http.Part getPart(String name) throws IOException, jakarta.servlet.ServletException {
+        for (jakarta.servlet.http.Part part : getParts()) if (part.getName().equals(name)) return part;
+        return null;
     }
 
     @Override

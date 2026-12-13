@@ -8,9 +8,8 @@ import io.veilgate.config.VeilgateTokenProvider;
 
 /**
  * Token rotation. While clients move from one token to the next, the server accepts the current
- * token and up to four previous ones: a handshake stores one key set per token, the current one
- * under the session id and the n-th previous one under {@code sid~n}, and the client's first record
- * shows which token it holds.
+ * token and up to four previous ones. The handshake envelope opens with exactly one of them, which
+ * shows the token the client holds, so a session has one key set, stored under its session id.
  */
 public final class TokenGenerations {
     /** Previous tokens used at most. */
@@ -34,9 +33,6 @@ public final class TokenGenerations {
     /** Store key of the key set derived from the n-th token (0 = the current one). */
     public static String key(String sid, int n) { return n == 0 ? sid : sid + "~" + n; }
 
-    /** How many store keys a session may have: 1 without rotation. */
-    public static int generations(VeilgateProperties props) {
-        List<String> previous = props.getPreviousTokens();
-        return previous == null || previous.isEmpty() ? 1 : 1 + MAX_PREVIOUS;
-    }
+    /** How many store keys a session has: always one, the handshake has already settled the token. */
+    public static int generations(VeilgateProperties props) { return 1; }
 }
