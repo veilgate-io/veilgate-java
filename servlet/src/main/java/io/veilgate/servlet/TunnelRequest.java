@@ -51,6 +51,8 @@ final class TunnelRequest extends HttpServletRequestWrapper {
     private final SealingResponse response;
     private final String method;
     private final String dispatchPath;
+    /** The configured session header (lower-cased): an outer-only header, like {@code x-pq-session}. */
+    private final String sessionHeaderLower;
     private final Map<String, List<String>> headers = new TreeMap<>(String.CASE_INSENSITIVE_ORDER);
     private final byte[] body;
     /** true: path questions are answered by the container, which re-mapped the request on forward. */
@@ -70,12 +72,13 @@ final class TunnelRequest extends HttpServletRequestWrapper {
 
     /** @throws IllegalArgumentException when the target is not a usable path */
     TunnelRequest(HttpServletRequest outer, SealingResponse response, String method, String target, JsonNode h, byte[] body,
-            boolean forward) {
+            boolean forward, String sessionHeader) {
         super(outer);
         this.response = response;
         this.method = method;
         this.body = body;
         this.forward = forward;
+        this.sessionHeaderLower = sessionHeader.toLowerCase(Locale.ROOT);
 
         int hash = target.indexOf('#');
         if (hash >= 0) target = target.substring(0, hash);
@@ -97,11 +100,13 @@ final class TunnelRequest extends HttpServletRequestWrapper {
 
         for (Enumeration<String> names = outer.getHeaderNames(); names != null && names.hasMoreElements();) {
             String name = names.nextElement();
-            if (!OUTER_ONLY.contains(name.toLowerCase(Locale.ROOT))) headers.put(name, Collections.list(outer.getHeaders(name)));
+            String lower = name.toLowerCase(Locale.ROOT);
+            if (!OUTER_ONLY.contains(lower) && !lower.equals(sessionHeaderLower)) headers.put(name, Collections.list(outer.getHeaders(name)));
         }
         for (Iterator<Map.Entry<String, JsonNode>> it = h.fields(); it.hasNext();) {
             Map.Entry<String, JsonNode> e = it.next();
-            if (!HOP_HEADERS.contains(e.getKey().toLowerCase(Locale.ROOT)) && e.getValue().isValueNode() && !e.getValue().isNull()) {
+            String lower = e.getKey().toLowerCase(Locale.ROOT);
+            if (!HOP_HEADERS.contains(lower) && !lower.equals(sessionHeaderLower) && e.getValue().isValueNode() && !e.getValue().isNull()) {
                 headers.remove(e.getKey());
                 headers.put(e.getKey(), List.of(e.getValue().asText()));
             }

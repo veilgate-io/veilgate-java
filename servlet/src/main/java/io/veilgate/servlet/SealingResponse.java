@@ -6,12 +6,21 @@ import java.io.OutputStreamWriter;
 import java.io.PrintWriter;
 import java.nio.charset.Charset;
 import java.nio.charset.StandardCharsets;
+import java.time.Instant;
+import java.time.ZoneOffset;
+import java.time.format.DateTimeFormatter;
+import java.util.ArrayList;
+import java.util.Collection;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Locale;
+import java.util.Map;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
 
 import com.fasterxml.jackson.databind.node.ObjectNode;
 
+import io.veilgate.crypto.Channels;
 import io.veilgate.crypto.Records;
 import io.veilgate.session.SyncSessionStore;
 import jakarta.servlet.AsyncContext;
@@ -19,25 +28,33 @@ import jakarta.servlet.AsyncEvent;
 import jakarta.servlet.AsyncListener;
 import jakarta.servlet.ServletOutputStream;
 import jakarta.servlet.WriteListener;
+import jakarta.servlet.http.Cookie;
 import jakarta.servlet.http.HttpServletResponse;
 import jakarta.servlet.http.HttpServletResponseWrapper;
 
 /**
- * Buffers what the application writes (status and body) and, once it is done, answers the outer
- * request with ONE sealed record {@code {s, b}}: outer status 200, {@code application/octet-stream},
- * {@code Cache-Control: no-store}. Nothing reaches the client before {@link #seal()}.
+ * Buffers what the application writes (status, headers and body) and, once it is done, answers the
+ * outer request with ONE sealed record {@code {s, b, h}}: outer status 200,
+ * {@code application/octet-stream}, {@code Cache-Control: no-store}. The application's headers travel
+ * inside the record; only the configured outer headers (by default {@code Set-Cookie}) and CORS
+ * headers are copied to the outer response. Nothing reaches the client before {@link #seal()}.
  */
 final class SealingResponse extends HttpServletResponseWrapper {
 
-    /** Headers that describe the inner body; the outer response carries a record instead. */
-    private static final Set<String> SWALLOWED = Set.of("content-length", "content-type", "content-encoding", "etag",
-            "transfer-encoding");
+    /** Headers that describe the inner hop: neither carried in the record nor copied outside. */
+    private static final Set<String> HOP = Set.of("content-length", "transfer-encoding", "content-encoding", "connection",
+            "keep-alive", "trailer");
+    private static final DateTimeFormatter HTTP_DATE = DateTimeFormatter.RFC_1123_DATE_TIME.withZone(ZoneOffset.UTC);
 
     private final HttpServletResponse outer;
     private final SyncSessionStore store;
     private final String sid;
     private final byte[] s2c;
     private final long requestCounter;
+    private final int pad;
+    private final Set<String> outerHeaders;
+    /** The application's response headers, lower-case name to values, in the order they were set. */
+    private final Map<String, List<String>> headers = new LinkedHashMap<>();
     private final AtomicBoolean sealed = new AtomicBoolean();
     private final ByteArrayOutputStream buffer = new ByteArrayOutputStream();
 
@@ -47,8 +64,15 @@ final class SealingResponse extends HttpServletResponseWrapper {
     private ServletOutputStream stream;
     private PrintWriter writer;
 
-    SealingResponse(HttpServletResponse outer, SyncSessionStore store, String sid, byte[] s2c, long requestCounter) {
+    /**
+     * @param pad          padding block of the record plaintext in bytes (0: none)
+     * @param outerHeaders lower-case names of the headers that stay on the outer response
+     */
+    SealingResponse(HttpServletResponse outer, SyncSessionStore store, String sid, byte[] s2c, long requestCounter,
+            int pad, Set<String> outerHeaders) {
         super(outer);
+        this.pad = pad;
+        this.outerHeaders = outerHeaders;
         this.outer = outer;
         this.store = store;
         this.sid = sid;
@@ -78,13 +102,30 @@ final class SealingResponse extends HttpServletResponseWrapper {
             Charset charset = forcedStatus > 0 ? StandardCharsets.UTF_8 : charset();
             out.set("b", VeilgateServletFilter.bodyNode(new String(body, charset)));
         }
+        if (forcedStatus <= 0) {
+            ObjectNode h = VeilgateServletFilter.JSON.createObjectNode();
+            if (contentType != null) h.put("content-type", contentTypeHeader());
+            for (Map.Entry<String, List<String>> e : headers.entrySet()) {
+                String name = e.getKey();
+                List<String> values = e.getValue();
+                if (outerHeaders.contains(name) || name.equals("vary") || name.startsWith("access-control-")) {
+                    for (String v : values) outer.addHeader(name, v);
+                } else if (values.size() == 1) {
+                    h.put(name, values.get(0));
+                } else if (!values.isEmpty()) {
+                    values.forEach(h.putArray(name)::add);
+                }
+            }
+            if (!h.isEmpty()) out.set("h", h);
+        }
         Long n = store.nextOutCounter(sid);
         if (n == null) {
             // The session vanished while the application was working: make the client handshake again.
             VeilgateServletFilter.writeJson(outer, 401, VeilgateServletFilter.JSON.createObjectNode().put("error", "pq_session"));
             return;
         }
-        byte[] record = Records.seal(s2c, n, Records.responseAad(requestCounter), VeilgateServletFilter.JSON.writeValueAsBytes(out));
+        byte[] record = Records.seal(s2c, n, Records.responseAad(requestCounter),
+                Channels.padJson(VeilgateServletFilter.JSON.writeValueAsBytes(out), pad));
         outer.setStatus(200);
         outer.setContentType("application/octet-stream");
         outer.setContentLength(record.length);
@@ -152,57 +193,88 @@ final class SealingResponse extends HttpServletResponseWrapper {
         if (sealed.get()) throw new IllegalStateException("response already committed");
         if (clearBuffer) resetBuffer();
         status = sc;
-        outer.setHeader("Location", location);
+        setHeader("Location", location);
     }
 
     // ---------------------------------------------------------------- headers
 
     @Override
-    public void setHeader(String name, String value) {
-        if (!swallow(name, value)) super.setHeader(name, value);
-    }
+    public void setHeader(String name, String value) { put(name, value, true); }
 
     @Override
-    public void addHeader(String name, String value) {
-        if (!swallow(name, value)) super.addHeader(name, value);
-    }
+    public void addHeader(String name, String value) { put(name, value, false); }
 
     @Override
-    public void setIntHeader(String name, int value) {
-        if (!swallow(name, null)) super.setIntHeader(name, value);
-    }
+    public void setIntHeader(String name, int value) { put(name, Integer.toString(value), true); }
 
     @Override
-    public void addIntHeader(String name, int value) {
-        if (!swallow(name, null)) super.addIntHeader(name, value);
-    }
+    public void addIntHeader(String name, int value) { put(name, Integer.toString(value), false); }
 
     @Override
-    public void setDateHeader(String name, long date) {
-        if (!swallow(name, null)) super.setDateHeader(name, date);
-    }
+    public void setDateHeader(String name, long date) { put(name, HTTP_DATE.format(Instant.ofEpochMilli(date)), true); }
 
     @Override
-    public void addDateHeader(String name, long date) {
-        if (!swallow(name, null)) super.addDateHeader(name, date);
-    }
+    public void addDateHeader(String name, long date) { put(name, HTTP_DATE.format(Instant.ofEpochMilli(date)), false); }
 
-    private boolean swallow(String name, String value) {
-        if (name == null) return false;
+    @Override
+    public void addCookie(Cookie cookie) { put("Set-Cookie", render(cookie), false); }
+
+    private synchronized void put(String name, String value, boolean replace) {
+        if (name == null || sealed.get()) return;
         String lower = name.toLowerCase(Locale.ROOT);
-        if (!SWALLOWED.contains(lower)) return false;
-        if (lower.equals("content-type") && value != null) setContentType(value);
-        return true;
+        if (HOP.contains(lower)) return;
+        if (lower.equals("content-type")) {
+            setContentType(value);
+        } else if (value == null) {
+            if (replace) headers.remove(lower);
+        } else {
+            List<String> values = headers.computeIfAbsent(lower, k -> new ArrayList<>(1));
+            if (replace) values.clear();
+            values.add(value);
+        }
+    }
+
+    /** {@code name=value; Attribute=value; Flag}: what a container writes for {@link #addCookie}. */
+    private static String render(Cookie cookie) {
+        StringBuilder sb = new StringBuilder(cookie.getName()).append('=').append(cookie.getValue() == null ? "" : cookie.getValue());
+        for (Map.Entry<String, String> a : cookie.getAttributes().entrySet()) {
+            String v = a.getValue();
+            if (v == null || v.equalsIgnoreCase("false")) continue;
+            sb.append("; ").append(a.getKey());
+            if (!v.isEmpty() && !v.equalsIgnoreCase("true")) sb.append('=').append(v);
+        }
+        return sb.toString();
+    }
+
+    private String contentTypeHeader() {
+        if (characterEncoding == null || contentType.toLowerCase(Locale.ROOT).contains("charset=")) return contentType;
+        return contentType + ";charset=" + characterEncoding;
     }
 
     @Override
-    public boolean containsHeader(String name) {
-        return "content-type".equalsIgnoreCase(name) ? contentType != null : super.containsHeader(name);
+    public synchronized boolean containsHeader(String name) {
+        return "content-type".equalsIgnoreCase(name) ? contentType != null : headers.containsKey(name.toLowerCase(Locale.ROOT));
     }
 
     @Override
-    public String getHeader(String name) {
-        return "content-type".equalsIgnoreCase(name) ? contentType : super.getHeader(name);
+    public synchronized String getHeader(String name) {
+        if ("content-type".equalsIgnoreCase(name)) return contentType;
+        List<String> values = headers.get(name.toLowerCase(Locale.ROOT));
+        return values == null || values.isEmpty() ? null : values.get(0);
+    }
+
+    @Override
+    public synchronized Collection<String> getHeaders(String name) {
+        if ("content-type".equalsIgnoreCase(name)) return contentType == null ? List.of() : List.of(contentType);
+        List<String> values = headers.get(name.toLowerCase(Locale.ROOT));
+        return values == null ? List.of() : List.copyOf(values);
+    }
+
+    @Override
+    public synchronized Collection<String> getHeaderNames() {
+        List<String> names = new ArrayList<>(headers.keySet());
+        if (contentType != null) names.add("content-type");
+        return names;
     }
 
     @Override
@@ -299,6 +371,7 @@ final class SealingResponse extends HttpServletResponseWrapper {
     @Override
     public void reset() {
         resetBuffer();
+        headers.clear();
         status = 200;
         contentType = null;
         characterEncoding = null;

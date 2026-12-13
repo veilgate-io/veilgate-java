@@ -10,7 +10,7 @@ plugins {
 ext {
     bootVersion = findProperty('bootVersion') ?: '3.5.16'
     // The release workflow passes -PreleaseVersion=<tag without the leading v>.
-    releaseVersion = findProperty('releaseVersion') ?: '0.1.0'
+    releaseVersion = findProperty('releaseVersion') ?: '0.2.0'
     descriptions = [
         'veilgate-core'   : 'Veilgate protocol core for the JVM: hybrid ML-KEM suites, key schedule and AES-256-GCM records.',
         'veilgate-webflux': 'Veilgate post-quantum tunnel for Spring Cloud Gateway and Spring WebFlux.',

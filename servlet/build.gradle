@@ -4,11 +4,14 @@ dependencies {
 
     // Provided by the host application or the servlet container.
     compileOnly 'jakarta.servlet:jakarta.servlet-api'
+    compileOnly 'jakarta.websocket:jakarta.websocket-api'          // only for WebSockets through the tunnel
+    compileOnly 'jakarta.websocket:jakarta.websocket-client-api'
     compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
     compileOnly 'org.springframework:spring-web'
     compileOnly 'org.springframework.data:spring-data-redis'   // only for session-store: redis
 
     testImplementation 'org.springframework.boot:spring-boot-starter-web'
+    testImplementation 'org.springframework.boot:spring-boot-starter-websocket'
     // The test client performs the client half of the handshake (key generation, decapsulation).
     testImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
 }

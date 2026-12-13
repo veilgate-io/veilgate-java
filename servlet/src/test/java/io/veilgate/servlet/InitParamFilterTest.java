@@ -49,7 +49,7 @@ class InitParamFilterTest {
         filter.init(config);
 
         TestKem kem = new TestKem(Suite.HYBRID_768);
-        MockHttpServletRequest hello = new MockHttpServletRequest("POST", "/tunnel/hello");
+        MockHttpServletRequest hello = new MockHttpServletRequest("POST", "/tunnel/open");
         hello.addHeader("Origin", "https://b.example");
         hello.setContent(("{\"v\":1,\"suites\":[\"hybrid-768\"],\"pk\":\"" + Base64.getEncoder().encodeToString(kem.publicKey()) + "\"}").getBytes());
         MockHttpServletResponse res = new MockHttpServletResponse();
@@ -85,7 +85,7 @@ class InitParamFilterTest {
         VeilgateServletFilter filter = new VeilgateServletFilter();
         filter.init(config);   // no token needed
 
-        for (String path : new String[] { "/pq/hello", "/admin/users" }) {
+        for (String path : new String[] { "/pq/open", "/admin/users" }) {
             MockHttpServletRequest request = new MockHttpServletRequest("POST", path);
             MockFilterChain chain = new MockFilterChain();
             filter.doFilter(request, new MockHttpServletResponse(), chain);

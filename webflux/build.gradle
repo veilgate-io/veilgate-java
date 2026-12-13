@@ -6,7 +6,10 @@ dependencies {
     compileOnly 'org.springframework:spring-webflux'
     compileOnly 'org.springframework.boot:spring-boot-autoconfigure'
     compileOnly 'io.projectreactor:reactor-core'
+    compileOnly 'io.projectreactor.netty:reactor-netty-http'     // only for WebSockets through the tunnel
     compileOnly 'org.springframework.data:spring-data-redis'   // only for session-store: redis
 
     testImplementation 'org.springframework.boot:spring-boot-starter-webflux'
+    // The test client performs the client half of the handshake (key generation, decapsulation).
+    testImplementation 'org.bouncycastle:bcprov-jdk18on:1.87'
 }

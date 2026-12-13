@@ -20,7 +20,7 @@ import io.veilgate.crypto.Records;
 import io.veilgate.crypto.Suite;
 
 /** A minimal Veilgate client for tests: handshake, sealed calls, and access to the raw exchange. */
-public final class TunnelClient {
+public class TunnelClient {
     private static final ObjectMapper JSON = new ObjectMapper();
 
     private final HttpClient http = HttpClient.newHttpClient();
@@ -28,10 +28,24 @@ public final class TunnelClient {
     private final String basePath;   // e.g. /pq
     private final String token;
 
+    // Plaintext handshake naming. Defaults match the veilgate 0.2.0 server defaults; a test with a
+    // non-default profile overrides them with naming(...) / fields(...) so client and server still agree.
+    private String openSegment = "/open";
+    private String callSegment = "/call";
+    private String sessionHeader = "X-PQ-Session";
+    private String fV = "v";
+    private String fSuites = "suites";
+    private String fPk = "pk";
+    private String fSuite = "suite";
+    private String fSid = "sid";
+    private String fCt = "ct";
+
     private String sid;
     private byte[] c2s;
     private byte[] s2c;
+    private byte[] chan;
     private long counter;
+    private JsonNode lastHeaders;
 
     /** The inner answer of one tunnelled call. */
     public record Result(int status, JsonNode body, HttpResponse<byte[]> outer) {}
@@ -44,17 +58,42 @@ public final class TunnelClient {
         this.token = token;
     }
 
+    /** Point the client at non-default open/call path segments and session header. */
+    public TunnelClient naming(String openSegment, String callSegment, String sessionHeader) {
+        this.openSegment = openSegment;
+        this.callSegment = callSegment;
+        this.sessionHeader = sessionHeader;
+        return this;
+    }
+
+    /** Use non-default handshake JSON field names (request, response and 426 body). */
+    public TunnelClient fields(String v, String suites, String pk, String suite, String sid, String ct) {
+        this.fV = v;
+        this.fSuites = suites;
+        this.fPk = pk;
+        this.fSuite = suite;
+        this.fSid = sid;
+        this.fCt = ct;
+        return this;
+    }
+
     public String sid() { return sid; }
+    /** The session's channel secret, for WebSocket tests. */
+    public byte[] chan() { return chan; }
+    /** The {@code h} member of the last response record: the application's response headers. */
+    public JsonNode lastHeaders() { return lastHeaders; }
+    public String openSegment() { return openSegment; }
+    public String callSegment() { return callSegment; }
 
     // ---------------------------------------------------------------- handshake
 
-    /** POST {base}/hello offering {@code suites} with the public key of {@code kem}; no interpretation. */
+    /** POST {base}{open} offering {@code suites} with the public key of {@code kem}; no interpretation. */
     public HttpResponse<byte[]> hello(TestKem kem, List<String> suites) throws IOException, InterruptedException {
         ObjectNode req = JSON.createObjectNode();
-        req.put("v", 1);
-        suites.forEach(req.putArray("suites")::add);
-        req.put("pk", Base64.getEncoder().encodeToString(kem.publicKey()));
-        return post("/hello", JSON.writeValueAsBytes(req), Map.of("Content-Type", "application/json"));
+        req.put(fV, 1);
+        suites.forEach(req.putArray(fSuites)::add);
+        req.put(fPk, Base64.getEncoder().encodeToString(kem.publicKey()));
+        return post(openSegment, JSON.writeValueAsBytes(req), Map.of("Content-Type", "application/json"));
     }
 
     public TunnelClient handshake() throws IOException, InterruptedException { return handshake(Suite.HYBRID_768); }
@@ -67,12 +106,13 @@ public final class TunnelClient {
             throw new IllegalStateException("hello answered " + res.statusCode() + " " + new String(res.body(), StandardCharsets.UTF_8));
         }
         JsonNode json = JSON.readTree(res.body());
-        if (!suite.id().equals(json.path("suite").asText())) throw new IllegalStateException("server chose " + json.path("suite"));
-        byte[] ct = Base64.getDecoder().decode(json.path("ct").asText());
+        if (!suite.id().equals(json.path(fSuite).asText())) throw new IllegalStateException("server chose " + json.path(fSuite));
+        byte[] ct = Base64.getDecoder().decode(json.path(fCt).asText());
         KeySchedule.Keys keys = KeySchedule.derive(suite, kem.decapsulate(ct), token, kem.publicKey(), ct);
-        this.sid = json.path("sid").asText();
+        this.sid = json.path(fSid).asText();
         this.c2s = keys.c2s();
         this.s2c = keys.s2c();
+        this.chan = keys.chan();
         this.counter = 0;
         return this;
     }
@@ -93,6 +133,7 @@ public final class TunnelClient {
         try {
             byte[] plain = Records.open(s2c, Records.responseAad(requestCounter), outer.body());
             JsonNode json = JSON.readTree(plain);
+            lastHeaders = json.path("h");
             return new Result(json.path("s").asInt(), json.get("b"), outer);
         } catch (GeneralSecurityException e) {
             throw new IllegalStateException("the response record did not open", e);
@@ -108,9 +149,9 @@ public final class TunnelClient {
         return Records.seal(c2s, ++counter, Records.requestAad(), JSON.writeValueAsBytes(msg));
     }
 
-    /** POST {base}/call with this session's id and the given record bytes; no interpretation. */
+    /** POST {base}{call} with this session's id and the given record bytes; no interpretation. */
     public HttpResponse<byte[]> send(byte[] record) throws IOException, InterruptedException {
-        return post("/call", record, Map.of("Content-Type", "application/octet-stream", "X-PQ-Session", sid));
+        return post(callSegment, record, Map.of("Content-Type", "application/octet-stream", sessionHeader, sid));
     }
 
     public HttpResponse<byte[]> post(String endpoint, byte[] body, Map<String, String> headers) throws IOException, InterruptedException {

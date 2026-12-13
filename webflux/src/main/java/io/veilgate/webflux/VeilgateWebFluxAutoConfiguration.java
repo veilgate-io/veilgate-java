@@ -44,7 +44,7 @@ public class VeilgateWebFluxAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(SessionStore.class)
         SessionStore veilgateRedisSessionStore(ReactiveRedisConnectionFactory factory, VeilgateProperties props) {
-            return new RedisSessionStore(new ReactiveStringRedisTemplate(factory), props.getRedis().getKeyPrefix());
+            return new RedisSessionStore(new ReactiveStringRedisTemplate(factory), props.getRedis().getKeyPrefix(), props.getMaxLifetime());
         }
     }
 
@@ -53,8 +53,8 @@ public class VeilgateWebFluxAutoConfiguration {
     static class MemoryStoreConfiguration {
         @Bean
         @ConditionalOnMissingBean(SessionStore.class)
-        SessionStore veilgateInMemorySessionStore() {
-            return new InMemorySessionStore();
+        SessionStore veilgateInMemorySessionStore(VeilgateProperties props) {
+            return new InMemorySessionStore(System::currentTimeMillis, props.getMaxLifetime(), props.getMaxPending());
         }
     }
 
@@ -62,5 +62,29 @@ public class VeilgateWebFluxAutoConfiguration {
     @ConditionalOnMissingBean
     VeilgateWebFilter veilgateWebFilter(VeilgateProperties props, SessionStore store, VeilgateTokenProvider tokens) {
         return new VeilgateWebFilter(props, store, tokens, new HybridKem(new SecureRandom()));
+    }
+
+    /** WebSockets through the tunnel at {base-path}{ws-path}; needs Reactor Netty for the connection to the application. */
+    @Configuration(proxyBeanMethods = false)
+    @ConditionalOnClass(name = { "reactor.netty.http.client.HttpClient", "org.springframework.web.reactive.socket.WebSocketHandler" })
+    @ConditionalOnProperty(prefix = "veilgate.ws", name = "enabled", matchIfMissing = true)
+    static class WebSocketConfiguration {
+        @Bean
+        @ConditionalOnMissingBean
+        VeilgateWebSocketHandler veilgateWebSocketHandler(VeilgateProperties props, SessionStore store, VeilgateWebFilter filter) {
+            int maxFrame = props.getMaxBodySize() + 512;
+            org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient client =
+                    new org.springframework.web.reactive.socket.client.ReactorNettyWebSocketClient(
+                            reactor.netty.http.client.HttpClient.create(),
+                            () -> reactor.netty.http.client.WebsocketClientSpec.builder().maxFramePayloadLength(maxFrame));
+            return new VeilgateWebSocketHandler(props, store, filter, client);
+        }
+
+        /** Ahead of the application's own mappings and of gateway routes. */
+        @Bean
+        org.springframework.web.reactive.HandlerMapping veilgateWebSocketMapping(VeilgateWebSocketHandler handler, VeilgateWebFilter filter) {
+            return new org.springframework.web.reactive.handler.SimpleUrlHandlerMapping(
+                    java.util.Map.of(filter.wsPath(), handler), org.springframework.core.Ordered.HIGHEST_PRECEDENCE + 10);
+        }
     }
 }

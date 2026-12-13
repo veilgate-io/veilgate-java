@@ -84,11 +84,66 @@ public class TestApp {
             return result;
         }
 
+        @GetMapping("/login")
+        ResponseEntity<Map<String, Object>> login(HttpServletResponse response) {
+            jakarta.servlet.http.Cookie cookie = new jakarta.servlet.http.Cookie("sid", "cookie-secret-123");
+            cookie.setHttpOnly(true);
+            cookie.setPath("/");
+            response.addCookie(cookie);
+            return ResponseEntity.status(201).header("X-Request-Id", "req-7f3a").header("Location", "/account/42")
+                    .header("X-Multi", "a").header("X-Multi", "b").body(Map.of("ok", true));
+        }
+
+        @GetMapping("/size")
+        Map<String, Object> size(@RequestParam int n) { return Map.of("data", "x".repeat(n)); }
+
         @GetMapping("/boom")
         String boom() { throw new IllegalStateException("boom"); }
 
         @GetMapping("/secret/data")
         Map<String, Object> secret() { return Map.of("secret", 42); }
+    }
+
+    /** The application's own WebSocket endpoint: echoes, reports what it was opened with, and can close on request. */
+    @Bean
+    org.springframework.web.socket.server.standard.ServerEndpointExporter serverEndpointExporter() {
+        return new org.springframework.web.socket.server.standard.ServerEndpointExporter();
+    }
+
+    @Bean
+    Chat chat() { return new Chat(); }
+
+    @jakarta.websocket.server.ServerEndpoint(value = "/secret/chat", subprotocols = { "v2", "v1" }, configurator = Chat.Config.class)
+    public static class Chat {
+        public static class Config extends jakarta.websocket.server.ServerEndpointConfig.Configurator {
+            @Override
+            public void modifyHandshake(jakarta.websocket.server.ServerEndpointConfig sec,
+                    jakarta.websocket.server.HandshakeRequest request, jakarta.websocket.HandshakeResponse response) {
+                List<String> auth = request.getHeaders().get("authorization");
+                sec.getUserProperties().put("auth", auth == null || auth.isEmpty() ? "" : auth.get(0));
+                sec.getUserProperties().put("query", String.valueOf(request.getQueryString()));
+            }
+        }
+
+        @jakarta.websocket.OnOpen
+        public void open(jakarta.websocket.Session session, jakarta.websocket.EndpointConfig config) throws IOException {
+            session.getBasicRemote().sendText("welcome " + config.getUserProperties().get("auth") + " "
+                    + config.getUserProperties().get("query") + " " + session.getNegotiatedSubprotocol());
+        }
+
+        @jakarta.websocket.OnMessage
+        public void text(jakarta.websocket.Session session, String message) throws IOException {
+            if (message.equals("bye")) {
+                session.close(new jakarta.websocket.CloseReason(jakarta.websocket.CloseReason.CloseCodes.getCloseCode(4001), "done"));
+            } else {
+                session.getBasicRemote().sendText("echo:" + message);
+            }
+        }
+
+        @jakarta.websocket.OnMessage
+        public void binary(jakarta.websocket.Session session, java.nio.ByteBuffer message) throws IOException {
+            session.getBasicRemote().sendBinary(message);
+        }
     }
 
     /** A second servlet: only reachable when the container maps the restored request again (forward mode). */

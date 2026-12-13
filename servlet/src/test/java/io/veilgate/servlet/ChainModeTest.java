@@ -168,25 +168,25 @@ class ChainModeTest extends TunnelTestSupport {
     void helloErrors() throws Exception {
         TunnelClient c = client();
         Map<String, String> json = Map.of("Content-Type", "application/json");
-        HttpResponse<byte[]> garbage = c.post("/hello", "nope".getBytes(StandardCharsets.UTF_8), json);
+        HttpResponse<byte[]> garbage = c.post(c.openSegment(), "nope".getBytes(StandardCharsets.UTF_8), json);
         assertThat(garbage.statusCode()).isEqualTo(400);
         assertThat(TunnelClient.error(garbage)).isEqualTo("bad_request");
 
-        HttpResponse<byte[]> shortKey = c.post("/hello", "{\"v\":1,\"suites\":[\"hybrid-768\"],\"pk\":\"AAAA\"}".getBytes(StandardCharsets.UTF_8), json);
+        HttpResponse<byte[]> shortKey = c.post(c.openSegment(), "{\"v\":1,\"suites\":[\"hybrid-768\"],\"pk\":\"AAAA\"}".getBytes(StandardCharsets.UTF_8), json);
         assertThat(shortKey.statusCode()).isEqualTo(400);
 
-        HttpResponse<byte[]> wrongVersion = c.post("/hello", "{\"v\":2,\"suites\":[\"hybrid-768\"]}".getBytes(StandardCharsets.UTF_8), json);
+        HttpResponse<byte[]> wrongVersion = c.post(c.openSegment(), "{\"v\":2,\"suites\":[\"hybrid-768\"]}".getBytes(StandardCharsets.UTF_8), json);
         assertThat(wrongVersion.statusCode()).isEqualTo(400);
 
         HttpResponse<byte[]> unknownSuite = c.hello(new TestKem(Suite.HYBRID_768), List.of("rot13"));
         assertThat(unknownSuite.statusCode()).isEqualTo(426);
         assertThat(TunnelClient.error(unknownSuite)).isEqualTo("suite_required");
 
-        HttpResponse<byte[]> tooLarge = c.post("/hello", new byte[16 * 1024 + 1], json);
+        HttpResponse<byte[]> tooLarge = c.post(c.openSegment(), new byte[16 * 1024 + 1], json);
         assertThat(tooLarge.statusCode()).isEqualTo(413);
         assertThat(TunnelClient.error(tooLarge)).isEqualTo("too_large");
 
-        assertThat(c.plain("GET", "/pq/hello", Map.of()).statusCode()).isEqualTo(405);
+        assertThat(c.plain("GET", "/pq/open", Map.of()).statusCode()).isEqualTo(405);
     }
 
     @Test
@@ -226,7 +226,7 @@ class ChainModeTest extends TunnelTestSupport {
         HttpResponse<String> other = c.plain("OPTIONS", "/pq/call", Map.of("Origin", "https://evil.example"));
         assertThat(other.headers().firstValue("Access-Control-Allow-Origin")).isEmpty();
 
-        HttpResponse<byte[]> hello = c.post("/hello", "{}".getBytes(StandardCharsets.UTF_8), Map.of("Origin", "https://app.example"));
+        HttpResponse<byte[]> hello = c.post(c.openSegment(), "{}".getBytes(StandardCharsets.UTF_8), Map.of("Origin", "https://app.example"));
         assertThat(hello.headers().firstValue("Access-Control-Allow-Origin")).contains("https://app.example");
     }
 }

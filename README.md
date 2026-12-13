@@ -37,9 +37,9 @@ Gradle:
 
 ```groovy
 dependencies {
-    implementation 'io.github.veilgate-io:veilgate-servlet:0.1.0'   // Spring MVC, servlet containers
+    implementation 'io.github.veilgate-io:veilgate-servlet:0.2.0'   // Spring MVC, servlet containers
     // or
-    implementation 'io.github.veilgate-io:veilgate-webflux:0.1.0'   // Spring Cloud Gateway, WebFlux
+    implementation 'io.github.veilgate-io:veilgate-webflux:0.2.0'   // Spring Cloud Gateway, WebFlux
 }
 ```
 
@@ -49,7 +49,7 @@ Maven:
 <dependency>
   <groupId>io.github.veilgate-io</groupId>
   <artifactId>veilgate-servlet</artifactId>   <!-- or veilgate-webflux -->
-  <version>0.1.0</version>
+  <version>0.2.0</version>
 </dependency>
 ```
 
@@ -60,7 +60,7 @@ veilgate:
   token: ${VEILGATE_TOKEN}      # shared access token; never sent over the wire
 ```
 
-That is the whole setup. Auto-configuration registers the filter, which serves `POST /pq/hello`
+That is the whole setup. Auto-configuration registers the filter, which serves `POST /pq/open`
 and `POST /pq/call` ahead of route matching, security and your controllers.
 
 All properties:
@@ -69,7 +69,11 @@ All properties:
 |---|---|---|
 | `veilgate.enabled` | `true` | Turn the tunnel on or off. With `false` nothing is registered: no endpoints, and protected paths are not enforced. |
 | `veilgate.token` | required | Salts the key schedule. A client with a different token cannot open the tunnel. |
-| `veilgate.base-path` | `/pq` | Where `/hello` and `/call` live. |
+| `veilgate.base-path` | `/pq` | Where the open and call endpoints live. |
+| `veilgate.open-path` | `/open` | Plaintext handshake path segment, appended to `base-path` (full path `/pq/open`). |
+| `veilgate.call-path` | `/call` | Encrypted call path segment, appended to `base-path` (full path `/pq/call`). |
+| `veilgate.session-header` | `X-PQ-Session` | Request header carrying the session id on a call. Compared case-insensitively. |
+| `veilgate.fields.*` | field name = default | Rename the handshake JSON fields: `v`, `suites`, `suite`, `pk`, `sid`, `ct`. See below. |
 | `veilgate.min-level` | `3` | Minimum NIST level a client must negotiate: `3` or `5`. |
 | `veilgate.protected-paths` | none | Patterns (`/api/auth/**`) reachable only through the tunnel. Plain requests get `403 tunnel_required`. |
 | `veilgate.session-store` | `memory` | `memory` for one instance, `redis` for several. |
@@ -83,6 +87,44 @@ All properties:
 | `veilgate.cors.allow-credentials` | `false` | Send `Access-Control-Allow-Credentials`. |
 | `veilgate.redis.key-prefix` | `veilgate:` | Prefix of every Redis key. |
 | `veilgate.servlet.forward` | `false` | `veilgate-servlet` only, see [Servlet specifics](#servlet-specifics). |
+| `veilgate.previous-tokens` | none | Tokens still accepted while clients move to a new one, newest first. At most four. |
+| `veilgate.handshake-limit.max` | `120` | Handshakes answered per client address and window before `429 rate_limited`. `0` disables. Counted per instance. |
+| `veilgate.handshake-limit.window` | `1m` | Counting window of the handshake limit. |
+| `veilgate.pad` | `256` | Pads each response record to a multiple of this many bytes, so its length does not reveal the response size. `0` turns it off. |
+| `veilgate.outer-headers` | `Set-Cookie` | Response headers of the application left on the outer response. Every other header travels inside the record. Set it to empty when you do not use cookies. |
+| `veilgate.max-lifetime` | `24h` | A session ends this long after its handshake, however busy it is. `0` = no limit. |
+| `veilgate.max-pending` | `10000` | In-memory store: sessions that may wait for their first record at once. |
+| `veilgate.ws-path` | `/ws` | WebSocket path segment, appended to `base-path` (full path `/pq/ws`). |
+| `veilgate.ws.enabled` | `true` | Serve WebSockets through the tunnel. |
+| `veilgate.ws.upstream` | this server, over loopback | Where the application's WebSocket endpoints listen, e.g. `ws://127.0.0.1:8080`. |
+| `veilgate.ws.connect-timeout` | `10s` | Time for the client's first record and for the application to accept the connection. |
+
+### Rename the plaintext handshake (optional)
+
+The plaintext parts of the protocol have configurable names: the open and call path segments, the
+session header, and the handshake JSON field names. The client (`@veilgate-io/client`) has the same
+options and must be configured to match; the defaults work out of the box.
+
+```yaml
+veilgate:
+  base-path: /gw
+  open-path: /handshake        # full path /gw/handshake (default /open)
+  call-path: /tunnel           # full path /gw/tunnel     (default /call)
+  session-header: X-Sess       # default X-PQ-Session
+  fields:                      # defaults equal the names below
+    v: ver
+    suites: algs
+    suite: alg
+    pk: key
+    sid: session
+    ct: cipher
+```
+
+These settings only change how the handshake looks on the wire: the path an attacker sees, the
+header name, and the JSON keys of the `/open` request, its response and the `426` body. They are
+cosmetic, not a security control. The encrypted records, the key schedule, the `error` key and the
+error codes do not change, and renaming is no substitute for the shared token or for TLS, which do
+the actual protecting. Client and server must agree on every name or the handshake fails.
 
 ### Turn it on or off per environment
 
@@ -146,6 +188,35 @@ and a gateway can share sessions through one Redis. Session keys are stored in R
 treat that Redis as part of the trust boundary (private network, AUTH, TLS).
 
 For another backend, expose your own bean: `SyncSessionStore` (servlet) or `SessionStore` (WebFlux).
+
+### Rotate the token
+
+```yaml
+veilgate:
+  token: ${VEILGATE_TOKEN}
+  previous-tokens:
+    - ${VEILGATE_OLD_TOKEN}
+```
+
+Set the new token, list the old one as previous, move the clients, then remove the old one.
+Meanwhile clients with either token are served. Use tokens of at least 128 random bits.
+
+### WebSockets
+
+The client's `tunnel.webSocket('/chat')` reaches your own WebSocket endpoint (`@ServerEndpoint`,
+a Spring `WebSocketHandler`, a gateway route) without changes to it. The filter serves
+`/pq/ws`, opens the WebSocket the client asked for on the application, and relays messages: sealed
+on the outside, plain on the inside.
+
+- `veilgate-servlet` needs Jakarta WebSocket in the container (Tomcat, Jetty and Undertow have it;
+  with Spring Boot add `spring-boot-starter-websocket` only if your own endpoints need it).
+- `veilgate-webflux` needs Reactor Netty. A message may be up to 64 KiB unless you raise the frame
+  size of the server (`WebsocketServerSpec`).
+- The relay connects to this same server over loopback (`ws://127.0.0.1:<port>`). Behind TLS
+  termination inside the application, or when the endpoints live elsewhere, set
+  `veilgate.ws.upstream`.
+- A WebSocket path listed in `protected-paths` is refused in plaintext and served through the
+  tunnel.
 
 ### Token from a secret manager
 
@@ -258,7 +329,7 @@ the protocol.
 
 ## Releasing
 
-Pushing a tag `v<version>` (for example `v0.1.0`) runs `.github/workflows/release.yml`: it builds,
+Pushing a tag `v<version>` (for example `v0.2.0`) runs `.github/workflows/release.yml`: it builds,
 publishes the three artifacts to Maven Central with that version, and attaches the jars to a GitHub
 Release. It needs these repository secrets and stops with an error if one is missing:
 

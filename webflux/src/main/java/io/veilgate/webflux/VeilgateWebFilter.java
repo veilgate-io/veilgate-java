@@ -9,10 +9,12 @@ import java.util.ArrayList;
 import java.util.Base64;
 import java.util.Iterator;
 import java.util.List;
+import java.util.Locale;
 import java.util.Map;
 import java.util.Optional;
 import java.util.Set;
 import java.util.concurrent.atomic.AtomicBoolean;
+import java.util.stream.Collectors;
 
 import org.reactivestreams.Publisher;
 import org.springframework.core.Ordered;
@@ -45,43 +47,64 @@ import com.fasterxml.jackson.databind.node.TextNode;
 
 import io.veilgate.config.VeilgateProperties;
 import io.veilgate.config.VeilgateTokenProvider;
+import io.veilgate.crypto.Channels;
 import io.veilgate.crypto.HybridKem;
 import io.veilgate.crypto.KeySchedule;
 import io.veilgate.crypto.Records;
 import io.veilgate.crypto.Suite;
+import io.veilgate.session.HandshakeLimiter;
 import io.veilgate.session.SessionData;
+import io.veilgate.session.TokenGenerations;
 import reactor.core.publisher.Flux;
 import reactor.core.publisher.Mono;
 
 /**
  * The gateway half of the Veilgate protocol (SPEC.md §4–§7).
  *
- * <p>{@code POST {base}/hello} negotiates a suite and encapsulates to the client's public key.
- * {@code POST {base}/call} opens the request record, <b>restores the original method, path, headers
+ * <p>{@code POST {base}{open}} negotiates a suite and encapsulates to the client's public key.
+ * {@code POST {base}{call}} opens the request record, <b>restores the original method, path, headers
  * and body</b>, and lets the request continue down the normal chain — route matching, filters and
  * downstream services see an ordinary plaintext request. The response is buffered and sealed on the
  * way back. It is a {@link WebFilter} (not a GlobalFilter) so it runs before routes are matched.
  */
 public class VeilgateWebFilter implements WebFilter, Ordered {
 
+    /** Default name of the session header; the actual name is {@code veilgate.session-header}. */
     public static final String SESSION_HEADER = "X-PQ-Session";
     private static final int VERSION = 1;
     private static final int MAX_HELLO_BYTES = 16 * 1024;
     private static final Set<String> METHODS = Set.of("GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS");
     /** Headers a tunnelled request may not set: they describe the outer hop, not the inner request. */
     private static final Set<String> HOP_HEADERS = Set.of("host", "content-length", "transfer-encoding", "connection",
-            "accept-encoding", "x-pq-session");
-    private static final ObjectMapper JSON = new ObjectMapper();
+            "accept-encoding");
+    /** Response headers that describe the inner hop: neither carried in the record nor copied outside. */
+    private static final Set<String> INNER_HOP = Set.of("content-length", "transfer-encoding", "content-encoding", "connection",
+            "keep-alive", "trailer");
+    static final ObjectMapper JSON = new ObjectMapper();
 
     private final VeilgateProperties props;
     private final SessionStore store;
     private final VeilgateTokenProvider tokens;
     private final HybridKem kem;
     private final SecureRandom random = new SecureRandom();
-    private final String helloPath;
+    private final String openPath;
     private final String callPath;
+    private final String sessionHeader;
+    private final VeilgateProperties.Fields fields;
+    private final Set<String> hopHeaders;
     private final List<Suite> allowed;
     private final List<PathPattern> protectedPaths;
+    private final HandshakeLimiter handshakes;
+    private final Set<String> outerHeaders;
+    private final String wsPath;
+    /** Marks the WebSocket relay's own loopback requests; never leaves this process and the loopback connection. */
+    private final String relaySecret;
+
+    String wsPath() { return wsPath; }
+    String relaySecret() { return relaySecret; }
+
+    /** One key set a record of a session may be sealed with, under its store key. */
+    record Candidate(String key, SessionData session) {}
 
     public VeilgateWebFilter(VeilgateProperties props, SessionStore store, VeilgateTokenProvider tokens, HybridKem kem) {
         this.props = props;
@@ -89,13 +112,35 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         this.tokens = tokens;
         this.kem = kem;
         String base = props.getBasePath().replaceAll("/+$", "");
-        this.helloPath = base + "/hello";
-        this.callPath = base + "/call";
+        this.openPath = base + segment(props.getOpenPath());
+        this.callPath = base + segment(props.getCallPath());
+        this.sessionHeader = props.getSessionHeader();
+        this.fields = props.getFields();
+        Set<String> hop = new java.util.HashSet<>(HOP_HEADERS);
+        hop.add(sessionHeader.toLowerCase());
+        this.hopHeaders = Set.copyOf(hop);
         this.allowed = Suite.atLeast(props.getMinLevel());
         if (allowed.isEmpty()) {
             throw new IllegalArgumentException("veilgate.min-level " + props.getMinLevel() + " excludes every suite (use 3 or 5)");
         }
         this.protectedPaths = props.getProtectedPaths().stream().map(PathPatternParser.defaultInstance::parse).toList();
+        this.wsPath = base + segment(props.getWsPath());
+        byte[] secret = new byte[32];
+        random.nextBytes(secret);
+        this.relaySecret = Base64.getUrlEncoder().withoutPadding().encodeToString(secret);
+        this.handshakes = new HandshakeLimiter(props.getHandshakeLimit().getMax(), props.getHandshakeLimit().getWindow());
+        this.outerHeaders = props.getOuterHeaders() == null ? Set.of()
+                : props.getOuterHeaders().stream().map(h -> h.toLowerCase(Locale.ROOT)).collect(Collectors.toUnmodifiableSet());
+    }
+
+    /** The key sets of a session, the current token's first. More than one only during a token rotation. */
+    Mono<List<Candidate>> candidates(String sid) {
+        return Flux.range(0, TokenGenerations.generations(props))
+                .concatMap(n -> {
+                    String key = TokenGenerations.key(sid, n);
+                    return store.find(key).map(session -> new Candidate(key, session));
+                })
+                .collectList();
     }
 
     @Override
@@ -105,32 +150,56 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
     public Mono<Void> filter(ServerWebExchange exchange, WebFilterChain chain) {
         ServerHttpRequest request = exchange.getRequest();
         PathContainer path = request.getPath().pathWithinApplication();
-        boolean hello = path.value().equals(helloPath);
+        boolean hello = path.value().equals(openPath);
         if (hello || path.value().equals(callPath)) {
             applyCors(exchange);
             if (request.getMethod() == HttpMethod.OPTIONS) return preflight(exchange);
             if (request.getMethod() != HttpMethod.POST) return error(exchange, HttpStatus.METHOD_NOT_ALLOWED, "method_not_allowed");
             return hello ? hello(exchange) : call(exchange, chain);
         }
+        HttpHeaders incoming = request.getHeaders();
+        if (path.value().equals(wsPath) && "websocket".equalsIgnoreCase(incoming.getUpgrade())) {
+            String client = clientKey(exchange);
+            InetSocketAddress local = request.getLocalAddress();
+            String upstream = local == null ? null
+                    : (request.getSslInfo() != null ? "wss" : "ws") + "://127.0.0.1:" + local.getPort() + request.getPath().contextPath().value();
+            return locked(client).flatMap(isLocked -> isLocked
+                    ? error(exchange, HttpStatus.TOO_MANY_REQUESTS, "locked")
+                    : chain.filter(exchange.mutate().request(request.mutate().headers(h -> {
+                        VeilgateWebSocketHandler.INTERNAL.forEach(h::remove);
+                        h.set(VeilgateWebSocketHandler.CLIENT_HEADER, client);
+                        if (upstream != null) h.set(VeilgateWebSocketHandler.LOCAL_HEADER, upstream);
+                    }).build()).build()));
+        }
+        // The relay's own loopback request for the application's WebSocket: it came through the tunnel.
+        String relay = incoming.getFirst(VeilgateWebSocketHandler.RELAY_HEADER);
+        boolean internal = VeilgateWebSocketHandler.INTERNAL.stream().anyMatch(incoming::containsKey);
+        ServerWebExchange plain = !internal ? exchange : exchange.mutate().request(request.mutate()
+                .headers(h -> VeilgateWebSocketHandler.INTERNAL.forEach(h::remove)).build()).build();
+        if (relay != null && java.security.MessageDigest.isEqual(relay.getBytes(StandardCharsets.UTF_8),
+                relaySecret.getBytes(StandardCharsets.UTF_8))) {
+            return chain.filter(plain);
+        }
         // Sensitive endpoints may be declared tunnel-only: refuse them in plaintext.
         for (PathPattern p : protectedPaths) {
             if (p.matches(path)) return error(exchange, HttpStatus.FORBIDDEN, "tunnel_required");
         }
-        return chain.filter(exchange);
+        return chain.filter(plain);
     }
 
-    // ---------------------------------------------------------------- /hello
+    // ---------------------------------------------------------------- open (handshake)
 
     private Mono<Void> hello(ServerWebExchange exchange) {
         String client = clientKey(exchange);
         return locked(client).flatMap(isLocked -> {
             if (isLocked) return error(exchange, HttpStatus.TOO_MANY_REQUESTS, "locked");
+            if (!handshakes.allow(client)) return error(exchange, HttpStatus.TOO_MANY_REQUESTS, "rate_limited");
             return readBody(exchange, MAX_HELLO_BYTES).flatMap(body -> {
                 JsonNode req;
                 try { req = JSON.readTree(body); } catch (Exception e) { return badRequest(exchange); }
-                if (req == null || req.path("v").asInt(-1) != VERSION || !req.path("suites").isArray()) return badRequest(exchange);
+                if (req == null || req.path(fields.getV()).asInt(-1) != VERSION || !req.path(fields.getSuites()).isArray()) return badRequest(exchange);
                 List<String> offered = new ArrayList<>();
-                req.path("suites").forEach(n -> offered.add(n.asText()));
+                req.path(fields.getSuites()).forEach(n -> offered.add(n.asText()));
                 // The client's most-preferred suite that meets our minimum level.
                 Optional<Suite> pick = offered.stream().map(Suite::byId).flatMap(Optional::stream).filter(allowed::contains).findFirst();
                 if (pick.isEmpty()) return suiteRequired(exchange, allowed.get(0));
@@ -140,19 +209,25 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 byte[] pk;
                 HybridKem.Encapsulation enc;
                 try {
-                    pk = Base64.getDecoder().decode(req.path("pk").asText(""));
+                    pk = Base64.getDecoder().decode(req.path(fields.getPk()).asText(""));
                     enc = kem.encapsulate(suite, pk);
                 } catch (IllegalArgumentException e) {
                     return badRequest(exchange);
                 }
-                KeySchedule.Keys keys = KeySchedule.derive(suite, enc.sharedSecret(), tokens.token(), pk, enc.cipherText());
                 byte[] sidBytes = new byte[16];
                 random.nextBytes(sidBytes);
                 String sid = Base64.getUrlEncoder().withoutPadding().encodeToString(sidBytes);
                 ObjectNode res = JSON.createObjectNode();
-                res.put("v", VERSION).put("suite", suite.id()).put("sid", sid)
-                        .put("ct", Base64.getEncoder().encodeToString(enc.cipherText()));
-                return store.create(sid, new SessionData(suite.id(), keys.c2s(), keys.s2c(), keys.chan(), false), props.getPendingTtl())
+                res.put(fields.getV(), VERSION).put(fields.getSuite(), suite.id()).put(fields.getSid(), sid)
+                        .put(fields.getCt(), Base64.getEncoder().encodeToString(enc.cipherText()));
+                // One key set per accepted token: the client's first record shows which token it holds.
+                List<String> accepted = TokenGenerations.tokens(tokens, props);
+                return Flux.range(0, accepted.size())
+                        .concatMap(n -> {
+                            KeySchedule.Keys keys = KeySchedule.derive(suite, enc.sharedSecret(), accepted.get(n), pk, enc.cipherText());
+                            return store.create(TokenGenerations.key(sid, n),
+                                    new SessionData(suite.id(), keys.c2s(), keys.s2c(), keys.chan(), false), props.getPendingTtl());
+                        })
                         .then(Mono.defer(() -> json(exchange, HttpStatus.OK, res)));
             });
         }).onErrorResume(DataBufferLimitException.class, e -> error(exchange, HttpStatus.PAYLOAD_TOO_LARGE, "too_large"));
@@ -160,14 +235,14 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
 
     private Mono<Void> suiteRequired(ServerWebExchange exchange, Suite suite) {
         ObjectNode body = JSON.createObjectNode();
-        body.put("error", "suite_required").put("suite", suite.id());
+        body.put("error", "suite_required").put(fields.getSuite(), suite.id());
         return json(exchange, HttpStatus.UPGRADE_REQUIRED, body);
     }
 
     // ---------------------------------------------------------------- /call
 
     private Mono<Void> call(ServerWebExchange exchange, WebFilterChain chain) {
-        String sid = exchange.getRequest().getHeaders().getFirst(SESSION_HEADER);
+        String sid = exchange.getRequest().getHeaders().getFirst(sessionHeader);
         if (sid == null || sid.isEmpty() || sid.length() > 64) return error(exchange, HttpStatus.UNAUTHORIZED, "pq_session");
         String client = clientKey(exchange);
         return locked(client).flatMap(isLocked -> {
@@ -176,31 +251,40 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                     .onErrorResume(DataBufferLimitException.class, e -> Mono.just(TOO_LARGE))
                     .flatMap(record -> record == TOO_LARGE
                             ? error(exchange, HttpStatus.PAYLOAD_TOO_LARGE, "too_large")
-                            : store.find(sid).map(Optional::of).defaultIfEmpty(Optional.empty())
-                                    .flatMap(found -> open(exchange, chain, sid, client, found, record)));
+                            : candidates(sid).flatMap(found -> open(exchange, chain, client, found, record)));
         });
     }
 
     private static final byte[] TOO_LARGE = new byte[0];
 
-    private Mono<Void> open(ServerWebExchange exchange, WebFilterChain chain, String sid, String client,
-            Optional<SessionData> found, byte[] record) {
+    private Mono<Void> open(ServerWebExchange exchange, WebFilterChain chain, String client, List<Candidate> found, byte[] record) {
         if (found.isEmpty()) return error(exchange, HttpStatus.UNAUTHORIZED, "pq_session");
-        SessionData session = found.get();
         if (record.length < Records.MIN_LENGTH) return badRequest(exchange);
-        byte[] plain;
-        try {
-            plain = Records.open(session.c2s(), Records.requestAad(), record);
-        } catch (GeneralSecurityException e) {
-            // Wrong token or tampering. A never-authenticated session is burned; count the failure.
-            Mono<Void> burn = session.authenticated() ? Mono.empty() : store.delete(sid);
-            return burn.then(store.recordFailure(client, props.getLockout().getDuration()))
+        byte[] opened = null;
+        Candidate match = null;
+        for (Candidate c : found) {
+            try {
+                opened = Records.open(c.session().c2s(), Records.requestAad(), record);
+                match = c;
+                break;
+            } catch (GeneralSecurityException e) {
+                // not sealed with this key set: try the next token generation
+            }
+        }
+        if (match == null) {
+            // Wrong token or tampering. Never-authenticated sessions are burned; count the failure.
+            return Flux.fromIterable(found).filter(c -> !c.session().authenticated()).concatMap(c -> store.delete(c.key()))
+                    .then(store.recordFailure(client, props.getLockout().getDuration()))
                     .then(Mono.defer(() -> error(exchange, HttpStatus.UNAUTHORIZED, "unauthorized")));
         }
+        Candidate used = match;
+        byte[] plain = opened;
         long counter = Records.counter(record);
-        return store.acceptCounter(sid, counter, props.getSeenMax(), props.getSessionTtl()).flatMap(fresh ->
-                fresh ? forward(exchange, chain, sid, session, counter, plain)
-                      : error(exchange, HttpStatus.CONFLICT, "pq_replay"));
+        // The client has shown which token it holds: the key sets of the other tokens are no longer needed.
+        return Flux.fromIterable(found).filter(c -> c != used).concatMap(c -> store.delete(c.key()))
+                .then(store.acceptCounter(used.key(), counter, props.getSeenMax(), props.getSessionTtl()))
+                .flatMap(fresh -> fresh ? forward(exchange, chain, used.key(), used.session(), counter, plain)
+                        : error(exchange, HttpStatus.CONFLICT, "pq_replay"));
     }
 
     /** Rebuild the plaintext request from {m,p,b,h} and continue the chain with a sealing response. */
@@ -232,14 +316,14 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 .method(HttpMethod.valueOf(method))
                 .uri(uri)
                 .headers(headers -> {
-                    headers.remove(SESSION_HEADER);
+                    headers.remove(sessionHeader);
                     headers.remove(HttpHeaders.CONTENT_LENGTH);
                     headers.remove(HttpHeaders.CONTENT_TYPE);
                     headers.remove(HttpHeaders.TRANSFER_ENCODING);
                     headers.remove(HttpHeaders.ACCEPT_ENCODING);   // the response must come back uncompressed to be sealed
                     for (Iterator<Map.Entry<String, JsonNode>> it = h.fields(); it.hasNext();) {
                         Map.Entry<String, JsonNode> e = it.next();
-                        if (!HOP_HEADERS.contains(e.getKey().toLowerCase()) && e.getValue().isValueNode()) {
+                        if (!hopHeaders.contains(e.getKey().toLowerCase()) && e.getValue().isValueNode()) {
                             headers.set(e.getKey(), e.getValue().asText());
                         }
                     }
@@ -261,6 +345,13 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 .then(Mono.defer(() -> sealing.isSealed() ? Mono.empty() : sealing.seal(-1, null)));
     }
 
+    /** Normalise a configured path segment to a single leading slash and no trailing slash, so {@code base + segment} is clean. */
+    private static String segment(String value) {
+        String s = value == null ? "" : value.trim();
+        s = s.replaceAll("^/+", "").replaceAll("/+$", "");
+        return "/" + s;
+    }
+
     private static URI innerUri(URI outer, String target) {
         int q = target.indexOf('?');
         String rawPath = q < 0 ? target : target.substring(0, q);
@@ -279,6 +370,11 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         private final byte[] s2c;
         private final long requestCounter;
         private final AtomicBoolean sealed = new AtomicBoolean();
+        /** What the application sets; carried inside the record instead of on the outer response. */
+        private final HttpHeaders inner = new HttpHeaders();
+
+        @Override
+        public HttpHeaders getHeaders() { return inner; }
 
         SealingResponse(ServerHttpResponse delegate, String sid, byte[] s2c, long requestCounter) {
             super(delegate);
@@ -326,11 +422,44 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
             ObjectNode out = JSON.createObjectNode();
             out.put("s", s);
             if (body != null && body.length > 0) out.set("b", bodyNode(body));
+            ServerHttpResponse outer = getDelegate();
+            if (status <= 0) {
+                ObjectNode h = JSON.createObjectNode();
+                inner.forEach((name, values) -> {
+                    String lower = name.toLowerCase(Locale.ROOT);
+                    if (INNER_HOP.contains(lower) || values == null || values.isEmpty()) return;
+                    if (outerHeaders.contains(lower) || lower.equals("vary") || lower.startsWith("access-control-")) {
+                        values.forEach(v -> outer.getHeaders().add(name, v));
+                    } else if (values.size() == 1) {
+                        h.put(lower, values.get(0));
+                    } else {
+                        values.forEach(h.putArray(lower)::add);
+                    }
+                });
+                if (!outerHeaders.contains("set-cookie") && !outer.getCookies().isEmpty()) {
+                    // Cookies set through addCookie(): carry them inside too.
+                    com.fasterxml.jackson.databind.node.ArrayNode cookies = JSON.createArrayNode();
+                    JsonNode existing = h.get("set-cookie");
+                    if (existing != null) { if (existing.isArray()) cookies.addAll((com.fasterxml.jackson.databind.node.ArrayNode) existing); else cookies.add(existing); }
+                    outer.getCookies().values().forEach(list -> list.forEach(c -> cookies.add(c.toString())));
+                    outer.getCookies().clear();
+                    h.set("set-cookie", cookies.size() == 1 ? cookies.get(0) : cookies);
+                }
+                if (!h.isEmpty()) out.set("h", h);
+            }
             byte[] plain;
-            try { plain = JSON.writeValueAsBytes(out); } catch (JsonProcessingException e) { return Mono.error(e); }
+            try { plain = Channels.padJson(JSON.writeValueAsBytes(out), props.getPad()); } catch (JsonProcessingException e) { return Mono.error(e); }
+            // The session vanished while the application was working: make the client handshake again.
+            Mono<Void> gone = Mono.defer(() -> {
+                byte[] bytes = "{\"error\":\"pq_session\"}".getBytes(StandardCharsets.UTF_8);
+                outer.setStatusCode(HttpStatus.UNAUTHORIZED);
+                outer.getHeaders().setContentType(MediaType.APPLICATION_JSON);
+                outer.getHeaders().setContentLength(bytes.length);
+                outer.getHeaders().setCacheControl("no-store");
+                return outer.writeWith(Mono.just(outer.bufferFactory().wrap(bytes)));
+            });
             return store.nextOutCounter(sid).flatMap(n -> {
                 byte[] record = Records.seal(s2c, n, Records.responseAad(requestCounter), plain);
-                ServerHttpResponse outer = getDelegate();
                 outer.setStatusCode(HttpStatus.OK);
                 HttpHeaders headers = outer.getHeaders();
                 headers.remove(HttpHeaders.CONTENT_ENCODING);
@@ -338,8 +467,8 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
                 headers.setContentType(MediaType.APPLICATION_OCTET_STREAM);
                 headers.setContentLength(record.length);
                 headers.setCacheControl("no-store");
-                return outer.writeWith(Mono.just(outer.bufferFactory().wrap(record)));
-            });
+                return outer.writeWith(Mono.just(outer.bufferFactory().wrap(record))).thenReturn(Boolean.TRUE);
+            }).switchIfEmpty(gone.thenReturn(Boolean.FALSE)).then();
         }
     }
 
@@ -416,7 +545,7 @@ public class VeilgateWebFilter implements WebFilter, Ordered {
         ServerHttpResponse response = exchange.getResponse();
         HttpHeaders h = response.getHeaders();
         h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_METHODS, "POST");
-        h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, " + SESSION_HEADER);
+        h.set(HttpHeaders.ACCESS_CONTROL_ALLOW_HEADERS, "Content-Type, " + sessionHeader);
         h.set(HttpHeaders.ACCESS_CONTROL_MAX_AGE, "600");
         response.setStatusCode(HttpStatus.NO_CONTENT);
         return response.setComplete();

@@ -17,6 +17,16 @@ public class InMemorySessionStore implements SessionStore {
     /** @param clock millisecond clock, injectable for tests */
     public InMemorySessionStore(LongSupplier clock) { this.store = new InMemorySyncSessionStore(clock); }
 
+    /**
+     * @param clock       millisecond clock, injectable for tests
+     * @param maxLifetime a session is dropped this long after its handshake, however busy it is (zero: no limit)
+     * @param maxPending  sessions that may wait for their first record at once (zero: no limit)
+     * @see InMemorySyncSessionStore#InMemorySyncSessionStore(LongSupplier, Duration, int)
+     */
+    public InMemorySessionStore(LongSupplier clock, Duration maxLifetime, int maxPending) {
+        this.store = new InMemorySyncSessionStore(clock, maxLifetime, maxPending);
+    }
+
     @Override
     public Mono<Void> create(String sid, SessionData data, Duration pendingTtl) {
         return Mono.fromRunnable(() -> store.create(sid, data, pendingTtl));

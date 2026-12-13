@@ -16,8 +16,14 @@ public class VeilgateProperties {
     private boolean enabled = true;
     /** Shared access token. Never sent over the wire: it salts the key schedule, so a client with a different token cannot open the tunnel. */
     private String token;
-    /** Where the tunnel endpoints live: {base-path}/hello and {base-path}/call. */
+    /** Where the tunnel endpoints live: {base-path}{open-path} and {base-path}{call-path}. */
     private String basePath = "/pq";
+    /** Plaintext handshake ("open") path segment, appended to {@code basePath}. Client and server must match. */
+    private String openPath = "/open";
+    /** Encrypted call path segment, appended to {@code basePath}. Client and server must match. */
+    private String callPath = "/call";
+    /** Request header that carries the session id on a call. Compared case-insensitively. Client and server must match. */
+    private String sessionHeader = "X-PQ-Session";
     /** Minimum NIST security level a client must negotiate: 3 (hybrid-768) or 5 (hybrid-1024). */
     private int minLevel = 3;
     /** memory = single instance; redis = shared by all gateway instances. */
@@ -35,10 +41,99 @@ public class VeilgateProperties {
      * request to one of them is rejected with 403 tunnel_required. Empty = the tunnel is optional everywhere.
      */
     private List<String> protectedPaths = new ArrayList<>();
+    /**
+     * Tokens that are still accepted while clients move to the current one (token rotation), newest
+     * first. At most four are used. Remove a token once no client holds it any more.
+     */
+    private List<String> previousTokens = new ArrayList<>();
+    /**
+     * Pad the plaintext of response records to a multiple of this many bytes, so the length of a record
+     * shows only which block the response falls in. 0 turns padding off.
+     */
+    private int pad = 256;
+    /**
+     * Response headers of the application that stay on the outer response. Every other header travels
+     * inside the record. Set-Cookie is kept outside by default because a browser stores a cookie only
+     * from a real response header; set this to an empty list when the application does not use cookies.
+     */
+    private List<String> outerHeaders = new ArrayList<>(List.of("Set-Cookie"));
+    /** A session ends this long after its handshake, however busy it is; the client then handshakes again. 0 = no limit. */
+    private Duration maxLifetime = Duration.ofHours(24);
+    /** In-memory store: sessions that may wait for their first record at once; beyond it the oldest is dropped. 0 = no limit. */
+    private int maxPending = 10_000;
+    /** WebSocket path segment, appended to {@code basePath}. Client and server must match. */
+    private String wsPath = "/ws";
+    private final HandshakeLimit handshakeLimit = new HandshakeLimit();
+    private final Ws ws = new Ws();
     private final Lockout lockout = new Lockout();
     private final Cors cors = new Cors();
     private final Redis redis = new Redis();
     private final Servlet servlet = new Servlet();
+    private final Fields fields = new Fields();
+
+    /**
+     * JSON field names of the plaintext {@code /open} handshake (request, response and the 426 body).
+     * They change only how the handshake looks on the wire; client and server must agree. They do not
+     * apply to the encrypted records, to the {@code error} key, or to any error-code strings.
+     */
+    public static class Fields {
+        /** Protocol version field (request and response). Its value stays {@code 1}; only the name is configurable. */
+        private String v = "v";
+        /** Offered suite ids, an array in the request. */
+        private String suites = "suites";
+        /** Chosen suite id (response and 426 body). */
+        private String suite = "suite";
+        /** Base64 client public key (request). */
+        private String pk = "pk";
+        /** Session id (response). */
+        private String sid = "sid";
+        /** Base64 KEM ciphertext (response). */
+        private String ct = "ct";
+
+        public String getV() { return v; }
+        public void setV(String v) { this.v = v; }
+        public String getSuites() { return suites; }
+        public void setSuites(String suites) { this.suites = suites; }
+        public String getSuite() { return suite; }
+        public void setSuite(String suite) { this.suite = suite; }
+        public String getPk() { return pk; }
+        public void setPk(String pk) { this.pk = pk; }
+        public String getSid() { return sid; }
+        public void setSid(String sid) { this.sid = sid; }
+        public String getCt() { return ct; }
+        public void setCt(String ct) { this.ct = ct; }
+    }
+
+    public static class HandshakeLimit {
+        /** Handshakes answered per client and window before 429 rate_limited. 0 disables the limit. */
+        private int max = 120;
+        /** The window in which handshakes are counted. */
+        private Duration window = Duration.ofMinutes(1);
+
+        public int getMax() { return max; }
+        public void setMax(int max) { this.max = max; }
+        public Duration getWindow() { return window; }
+        public void setWindow(Duration window) { this.window = window; }
+    }
+
+    public static class Ws {
+        /** Serve WebSockets through the tunnel at {base-path}{ws-path}. */
+        private boolean enabled = true;
+        /**
+         * Where the application's WebSocket endpoints listen, e.g. ws://127.0.0.1:8080. Empty (default):
+         * this server itself, over loopback, on the port the request arrived at.
+         */
+        private String upstream = "";
+        /** Time for the client's first record and for the application to accept the connection. */
+        private Duration connectTimeout = Duration.ofSeconds(10);
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getUpstream() { return upstream; }
+        public void setUpstream(String upstream) { this.upstream = upstream; }
+        public Duration getConnectTimeout() { return connectTimeout; }
+        public void setConnectTimeout(Duration connectTimeout) { this.connectTimeout = connectTimeout; }
+    }
 
     public static class Lockout {
         /** Records that fail to authenticate (wrong token / tampering) per client address before 429. 0 disables. */
@@ -90,6 +185,12 @@ public class VeilgateProperties {
     public void setToken(String token) { this.token = token; }
     public String getBasePath() { return basePath; }
     public void setBasePath(String basePath) { this.basePath = basePath; }
+    public String getOpenPath() { return openPath; }
+    public void setOpenPath(String openPath) { this.openPath = openPath; }
+    public String getCallPath() { return callPath; }
+    public void setCallPath(String callPath) { this.callPath = callPath; }
+    public String getSessionHeader() { return sessionHeader; }
+    public void setSessionHeader(String sessionHeader) { this.sessionHeader = sessionHeader; }
     public int getMinLevel() { return minLevel; }
     public void setMinLevel(int minLevel) { this.minLevel = minLevel; }
     public Store getSessionStore() { return sessionStore; }
@@ -104,8 +205,23 @@ public class VeilgateProperties {
     public void setMaxBodySize(int maxBodySize) { this.maxBodySize = maxBodySize; }
     public List<String> getProtectedPaths() { return protectedPaths; }
     public void setProtectedPaths(List<String> protectedPaths) { this.protectedPaths = protectedPaths; }
+    public List<String> getPreviousTokens() { return previousTokens; }
+    public void setPreviousTokens(List<String> previousTokens) { this.previousTokens = previousTokens; }
+    public int getPad() { return pad; }
+    public void setPad(int pad) { this.pad = pad; }
+    public List<String> getOuterHeaders() { return outerHeaders; }
+    public void setOuterHeaders(List<String> outerHeaders) { this.outerHeaders = outerHeaders; }
+    public Duration getMaxLifetime() { return maxLifetime; }
+    public void setMaxLifetime(Duration maxLifetime) { this.maxLifetime = maxLifetime; }
+    public int getMaxPending() { return maxPending; }
+    public void setMaxPending(int maxPending) { this.maxPending = maxPending; }
+    public String getWsPath() { return wsPath; }
+    public void setWsPath(String wsPath) { this.wsPath = wsPath; }
+    public HandshakeLimit getHandshakeLimit() { return handshakeLimit; }
+    public Ws getWs() { return ws; }
     public Lockout getLockout() { return lockout; }
     public Cors getCors() { return cors; }
     public Redis getRedis() { return redis; }
     public Servlet getServlet() { return servlet; }
+    public Fields getFields() { return fields; }
 }

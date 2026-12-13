@@ -55,7 +55,7 @@ public class VeilgateServletAutoConfiguration {
         @Bean
         @ConditionalOnMissingBean(SyncSessionStore.class)
         SyncSessionStore veilgateRedisSessionStore(RedisConnectionFactory factory, VeilgateProperties props) {
-            return new RedisSyncSessionStore(new StringRedisTemplate(factory), props.getRedis().getKeyPrefix());
+            return new RedisSyncSessionStore(new StringRedisTemplate(factory), props.getRedis().getKeyPrefix(), props.getMaxLifetime());
         }
     }
 
@@ -64,8 +64,8 @@ public class VeilgateServletAutoConfiguration {
     static class MemoryStoreConfiguration {
         @Bean
         @ConditionalOnMissingBean(SyncSessionStore.class)
-        SyncSessionStore veilgateInMemorySessionStore() {
-            return new InMemorySyncSessionStore();
+        SyncSessionStore veilgateInMemorySessionStore(VeilgateProperties props) {
+            return new InMemorySyncSessionStore(System::currentTimeMillis, props.getMaxLifetime(), props.getMaxPending());
         }
     }
 
